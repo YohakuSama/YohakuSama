@@ -47,7 +47,7 @@ UPDATE_TIMER = "hiddify-private-security-update.timer"
 OWNED_UNITS = (SERVICE, TIMER, "hiddify-private-guard.service", RENEW_TIMER,
                "hiddify-private-renew.service", UPDATE_TIMER,
                "hiddify-private-security-update.service")
-INSTALLER_VERSION = "2.0-almalinux10"
+INSTALLER_VERSION = "2.0.1-almalinux10"
 TABLE = "hiddify_private"
 ETC = P("/etc/hiddify-private")
 OPT = P("/opt/hiddify-private")
@@ -245,6 +245,22 @@ def install_dependencies():
     check_pass("AlmaLinux packages, HTTP/2 curl and SELinux Enforcing")
 
 
+def assigned_global_addresses(links):
+    # iproute2 can emit empty addr_info objects when filtering by scope.
+    # Only the local field denotes a locally assigned address; never use peer/address.
+    for link in links:
+        for record in link.get("addr_info", []):
+            raw = record.get("local")
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                address = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if address.is_global:
+                yield link["ifname"], address
+
+
 def firewall_zones(ip, ipv6):
     # Resolve only interfaces owning the public DNS addresses; never change the default zone or SSH.
     if not firewalld_active():
@@ -258,14 +274,17 @@ def firewall_zones(ip, ipv6):
             "Source-bound firewalld zones require manual integration; refusing to guess firewall policy.")
     wanted = {ipaddress.ip_address(x) for x in (ip, ipv6) if x}
     zones = set()
-    for link in json.loads(run(["ip", "-j", "addr", "show", "scope", "global"]).stdout):
-        if any(ipaddress.ip_address(a["local"]) in wanted for a in link.get("addr_info", [])):
-            r = run(["firewall-cmd", "--get-zone-of-interface=" + link["ifname"]], check=False)
-            zone = r.stdout.strip()
-            if r.returncode or not zone or zone == "no zone":
-                zone = run(["firewall-cmd", "--get-default-zone"]).stdout.strip()
-            require(re.fullmatch(r"[A-Za-z0-9_-]+", zone), "Invalid firewalld zone.")
-            zones.add(zone)
+    links = json.loads(run(["ip", "-j", "addr", "show", "scope", "global"]).stdout)
+    addresses = list(assigned_global_addresses(links))
+    require(wanted <= {address for _, address in addresses},
+            "Cannot locate all public DNS addresses on local interfaces.")
+    for interface in sorted({name for name, address in addresses if address in wanted}):
+        r = run(["firewall-cmd", "--get-zone-of-interface=" + interface], check=False)
+        zone = r.stdout.strip()
+        if r.returncode or not zone or zone == "no zone":
+            zone = run(["firewall-cmd", "--get-default-zone"]).stdout.strip()
+        require(re.fullmatch(r"[A-Za-z0-9_-]+", zone), "Invalid firewalld zone.")
+        zones.add(zone)
     require(zones, "Cannot determine the firewalld zone of the VPS public interface.")
     return sorted(zones)
 
@@ -345,12 +364,9 @@ def selinux_restore(*paths):
 
 def dns_preflight(domain):
     info("Checking public DNS against this VPS's assigned addresses (no CDN/reverse proxy).")
-    local = set()
-    for link in json.loads(run(["ip", "-j", "addr", "show", "scope", "global"]).stdout):
-        for a in link.get("addr_info", []):
-            address = ipaddress.ip_address(a["local"])
-            if address.is_global:
-                local.add(address)
+    links = json.loads(run(["ip", "-j", "addr", "show", "scope", "global"]).stdout)
+    local = {address for _, address in assigned_global_addresses(links)}
+    require(local, "No assigned public address found; inspect ip -j addr show scope global.")
     public = {}
     for q, v in (("A", 4), ("AAAA", 6)):
         output = run(["dig", "@9.9.9.9", "+time=5", "+tries=2", "+short", domain, q]).stdout
@@ -1311,7 +1327,16 @@ def self_test():
         except RuntimeError:
             continue
         die("Accepted invalid domain " + bad)
-    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback.")
+    # Regression: scope-filtered iproute2 JSON can contain empty objects.
+    links = [{"ifname": "eth0", "addr_info": [
+        {}, {"family": "inet", "local": "8.8.8.8"}, {"local": "10.0.0.2"},
+        {"address": "8.8.4.4"}, {"local": "invalid"},
+        {"family": "inet6", "local": "2606:4700::1111"}, {}]}]
+    require(list(assigned_global_addresses(links)) == [
+        ("eth0", ipaddress.ip_address("8.8.8.8")),
+        ("eth0", ipaddress.ip_address("2606:4700::1111"))],
+        "iproute2 public address parsing regression")
+    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback, iproute2 address parsing.")
     print("NOT TESTED: actual Hiddify binary, nftables parser, ACME, systemd, live authentication, external DMIT/GFW/app behavior.")
 
 

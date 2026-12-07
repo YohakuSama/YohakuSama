@@ -1,6 +1,6 @@
 # Hiddify 私有部署脚本
 
-版本：2.0-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
+版本：2.0.1-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
 
 ## 部署
 
@@ -18,6 +18,10 @@ sudo python3 hiddify-private-deploy.py deploy
 ```
 
 按提示输入域名和证书联系邮箱。脚本不使用第三方回落或公开订阅，不关闭 SELinux，也不替换内核。部署候选包括 VLESS XHTTP HTTP/2 TLS、AmneziaWG 和 Hysteria 2。固定核心发行版及校验值见源码。
+
+### 2.0.1 修复
+
+兼容 iproute2 地址列表中的空对象，统一 DNS 和防火墙接口地址解析。仍然严格验证公网 DNS 指向本机真实地址，不接受对端地址或 CDN 地址。
 
 ## 客户端及维护
 
