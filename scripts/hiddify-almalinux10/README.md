@@ -1,6 +1,6 @@
 # Hiddify 私有部署脚本
 
-版本：2.0.2-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
+版本：2.0.3-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
 
 ## 部署
 
@@ -26,6 +26,19 @@ sudo python3 hiddify-private-deploy.py deploy
 ### 2.0.2 修复
 
 按照 v6.0.0 官方 CLI 发布流水线识别发行包。glibc 版本无需强制附带 libcronet.so；如归档附带该库则校验并安装。安装前仍须验证上游归档 SHA-256、ELF 依赖及核心版本。运行期间验证实际安装文件，拒绝新增或篡改动态库。
+
+### 2.0.3 修复
+
+在 umask 077 下显式设置程序目录 0755 和配置目录 0750，保留状态目录 0700 和私钥 0640。启动前以专用服务 UID 检查执行和读取权限。
+
+失败后保留有效 ACME 证书的重试方式：
+
+```bash
+sudo python3 hiddify-private-deploy.py uninstall --yes
+sudo python3 hiddify-private-deploy.py deploy --reuse-certificate --domain YOUR_DOMAIN --email YOUR_EMAIL
+```
+
+仅在已有匹配的专用证书时使用 `--reuse-certificate`，脚本验证证书信任链、域名、有效期及私钥匹配，不重新申请证书。
 
 ## 客户端及维护
 

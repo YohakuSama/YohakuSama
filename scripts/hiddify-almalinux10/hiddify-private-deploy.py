@@ -47,7 +47,7 @@ UPDATE_TIMER = "hiddify-private-security-update.timer"
 OWNED_UNITS = (SERVICE, TIMER, "hiddify-private-guard.service", RENEW_TIMER,
                "hiddify-private-renew.service", UPDATE_TIMER,
                "hiddify-private-security-update.service")
-INSTALLER_VERSION = "2.0.2-almalinux10"
+INSTALLER_VERSION = "2.0.3-almalinux10"
 TABLE = "hiddify_private"
 ETC = P("/etc/hiddify-private")
 OPT = P("/opt/hiddify-private")
@@ -171,12 +171,20 @@ def validate_email(email):
     return email
 
 
+def mkdir_exact(path, mode, gid=None):
+    # The process umask is deliberately 077; set final directory permissions explicitly.
+    path.mkdir(mode=0o700)
+    if gid is not None:
+        os.chown(path, 0, gid)
+    path.chmod(mode)
+
+
 def fresh_paths():
     return [ETC, OPT, STATE, RUNTIME, TOOL, HOOK, SYSCTL, MODULES, PROFILE,
             *(UNIT / unit for unit in OWNED_UNITS)]
 
 
-def system_preflight():
+def system_preflight(reuse_certificate=False):
     root_required()
     release = {}
     for line in P("/etc/os-release").read_text().splitlines():
@@ -193,8 +201,12 @@ def system_preflight():
     require(os.uname().machine in ASSETS, "Only amd64 and arm64 are supported.")
     for p in fresh_paths():
         require(not p.exists() and not p.is_symlink(), f"Existing deployment or path: {p}; refusing overwrite.")
-    require(not (P("/etc/letsencrypt/renewal") / (CERT_NAME + ".conf")).exists()
-            and not LINEAGE.exists(), "An existing certificate lineage must be handled manually first.")
+    renewal = P("/etc/letsencrypt/renewal") / (CERT_NAME + ".conf")
+    if reuse_certificate:
+        require(renewal.is_file() and LINEAGE.is_dir(), "No complete existing ACME lineage to reuse.")
+    else:
+        require(not renewal.exists() and not LINEAGE.exists(),
+                "Existing certificate lineage: use --reuse-certificate for a verified matching certificate.")
     try:
         pwd.getpwnam(USER)
     except KeyError:
@@ -432,7 +444,7 @@ def download_core():
             # Python 3.12+ safe extraction filter rejects escaping paths and unsafe links.
             tar.extractall(dest, filter="data")
         binary, cronet = release_payload(dest)
-        OPT.mkdir(mode=0o755)
+        mkdir_exact(OPT, 0o755)
         shutil.copy2(binary, BIN)
         os.chmod(BIN, 0o755)
         if cronet is not None:
@@ -735,11 +747,31 @@ WantedBy=timers.target
     run(["systemd-analyze", "verify", *(UNIT / x for x in OWNED_UNITS)], timeout=60)
 
 
-def install_certificate(domain, email):
-    info("Requesting a public TLS certificate with ACME HTTP-01.")
-    run(["certbot", "certonly", "--standalone", "--preferred-challenges", "http",
-         "--non-interactive", "--agree-tos", "--email", email, "--cert-name", CERT_NAME,
-         "-d", domain], capture=False, timeout=600)
+def validate_retained_certificate(domain):
+    # Reuse only the dedicated Certbot lineage, with a trusted, matching certificate and key.
+    for name in ("fullchain.pem", "chain.pem", "privkey.pem"):
+        require((LINEAGE / name).is_file(), "Incomplete existing ACME lineage: " + name)
+    cert = LINEAGE / "fullchain.pem"
+    key = LINEAGE / "privkey.pem"
+    san = run(["openssl", "x509", "-in", cert, "-noout", "-ext", "subjectAltName"]).stdout
+    require(re.findall(r"DNS:([^,\s]+)", san) == [domain], "Existing certificate DNS names do not match requested domain.")
+    run(["openssl", "verify", "-purpose", "sslserver", "-verify_hostname", domain,
+         "-untrusted", LINEAGE / "chain.pem", cert])
+    run(["openssl", "x509", "-in", cert, "-noout", "-checkend", "86400"])
+    cert_public = run(["openssl", "x509", "-in", cert, "-noout", "-pubkey"]).stdout.strip()
+    key_public = run(["openssl", "pkey", "-in", key, "-pubout"]).stdout.strip()
+    require(cert_public and cert_public == key_public, "Existing certificate and private key do not match.")
+
+
+def install_certificate(domain, email, reuse_certificate=False):
+    if reuse_certificate:
+        validate_retained_certificate(domain)
+        info("Reusing verified existing ACME certificate (no new issuance).")
+    else:
+        info("Requesting a public TLS certificate with ACME HTTP-01.")
+        run(["certbot", "certonly", "--standalone", "--preferred-challenges", "http",
+             "--non-interactive", "--agree-tos", "--email", email, "--cert-name", CERT_NAME,
+             "-d", domain], capture=False, timeout=600)
     require((LINEAGE / "fullchain.pem").is_file() and (LINEAGE / "privkey.pem").is_file(), "ACME certificate files missing.")
     renew_certificate(restart=False)
     hook = f'''#!/bin/sh
@@ -749,7 +781,7 @@ exec {TOOL} renew-certificate
 '''
     HOOK.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(HOOK, hook, mode=0o755)
-    check_pass("ACME certificate issued and installed")
+    check_pass("ACME certificate verified and installed" if reuse_certificate else "ACME certificate issued and installed")
 
 
 def renew_certificate(restart=True):
@@ -786,6 +818,19 @@ def set_bbr():
     require(run(["sysctl", "-n", "net.core.default_qdisc"]).stdout.strip() == "fq", "FQ default not active.")
     # Existing NIC qdisc is not forcibly replaced, to avoid disconnecting SSH.
     check_pass("Linux BBR and default FQ")
+
+
+def verify_service_access():
+    # Check DAC as the actual service account after restorecon, not just as installer root.
+    prefix = ["runuser", "-u", USER, "--"]
+    for flag, path in (("-x", BIN), ("-r", ETC / "config.json"),
+                       ("-r", ETC / "fullchain.pem"), ("-r", ETC / "privkey.pem")):
+        require(run(prefix + ["/usr/bin/test", flag, path], check=False, cwd="/").returncode == 0,
+                "Dedicated service user cannot access " + str(path))
+    result = run(prefix + ["/usr/bin/env", "LD_LIBRARY_PATH=" + str(OPT), BIN, "version"],
+                 check=False, cwd="/", timeout=30)
+    require(result.returncode == 0, "Dedicated service user cannot execute the core version command.")
+    check_pass("Dedicated service UID can execute core and read configuration and certificate")
 
 
 def wait_listeners():
@@ -1092,7 +1137,7 @@ def cleanup_owned(*, keep_cert=True, keep_profile=False):
 
 def deploy(args):
     RESULTS.clear()
-    system_preflight()
+    system_preflight(reuse_certificate=args.reuse_certificate)
     domain = validate_domain(args.domain or input("Owned domain: "))
     email = validate_email(args.email or input("ACME contact email: "))
     install_dependencies()
@@ -1108,14 +1153,13 @@ def deploy(args):
     try:
         run(["useradd", "--system", "--user-group", "--no-create-home", "--shell", shutil.which("nologin") or "/usr/sbin/nologin", USER])
         gid = pwd.getpwnam(USER).pw_gid
-        ETC.mkdir(mode=0o750)
-        os.chown(ETC, 0, gid)
+        mkdir_exact(ETC, 0o750, gid=gid)
         shutil.copyfile(P(__file__).resolve(), TOOL)
         os.chmod(TOOL, 0o755)
         download_core()
         set_bbr()
         add_host_ports(["80/tcp"])
-        install_certificate(domain, email)
+        install_certificate(domain, email, reuse_certificate=args.reuse_certificate)
         keys = {"uuid": str(uuid.uuid4()), "hy2": secrets.token_hex(32), "path": "/" + secrets.token_hex(12),
                 "server_private": wgkey(), "client_private": wgkey(), "psk": wgpsk()}
         keys["server_public"] = wgpub(keys["server_private"])
@@ -1129,6 +1173,7 @@ def deploy(args):
         add_host_ports(["443/tcp", "443/udp", f"{AWG_PORT}/udp"])
         check_host_ports()
         service_files()
+        verify_service_access()
         info("Starting core with external protocol ports gated. Running mandatory local acceptance tests.")
         run(["systemctl", "start", SERVICE], timeout=90)
         acceptance(profile, domain, ipv6)
@@ -1242,7 +1287,7 @@ def uninstall(args):
     shutil.rmtree(STATE)
     info("Installer-owned services, credentials and firewall removed. DNF packages and EPEL/CRB remain.")
     if not args.delete_certificate:
-        info("ACME lineage retained; use --delete-certificate during removal if desired.")
+        info("ACME lineage retained; deploy --reuse-certificate with the same domain to reuse it.")
 
 
 
@@ -1377,7 +1422,16 @@ def self_test():
         library = bundle / "libcronet.so"
         library.touch()
         require(release_payload(root) == (cli, library), "Bundled Cronet archive rejected")
-    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback, iproute2 address parsing, release payload layout.")
+    with tempfile.TemporaryDirectory(prefix="hiddify-mode-test-") as d:
+        before = os.umask(0o077)
+        try:
+            for name, mode in (("opt", 0o755), ("etc", 0o750), ("state", 0o700)):
+                path = P(d) / name
+                mkdir_exact(path, mode)
+                require(path.stat().st_mode & 0o777 == mode, "Directory mode changed by umask")
+        finally:
+            os.umask(before)
+    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback, iproute2 address parsing, release payload layout, exact directory modes.")
     print("NOT TESTED: actual Hiddify binary, nftables parser, ACME, systemd, live authentication, external DMIT/GFW/app behavior.")
 
 
@@ -1387,6 +1441,7 @@ def main():
     p = subs.add_parser("deploy", help="One-time gated installation on a clean AlmaLinux 10 VPS")
     p.add_argument("--domain")
     p.add_argument("--email")
+    p.add_argument("--reuse-certificate", action="store_true", help="Reuse the verified matching dedicated Certbot lineage")
     p.add_argument("--no-security-updates", action="store_true", help="Do not create the dedicated security RPM update timer")
     subs.add_parser("self-test", help="Offline static/unit tests without modifying the host")
     subs.add_parser("status", help="Show service and latest acceptance results")

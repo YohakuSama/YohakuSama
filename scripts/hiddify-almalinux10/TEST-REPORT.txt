@@ -1,9 +1,8 @@
-AlmaLinux 10 deployment candidate v2.0.2 (2026-12-07)
+AlmaLinux 10 deployment candidate v2.0.3
 PASS: Python compilation and built-in offline self-test.
-PASS: 18 regression tests (12 existing tests and 6 release/runtime tests).
-PASS: Standalone CLI and optional bundled Cronet payload recognition; duplicate library rejected.
-PASS: Missing ELF dependency rejected using a mocked ldd result.
-PASS: Real ELF loader and version check using a compiled C test fixture (not Hiddify).
-PASS: Integrity guard accepts approved standalone CLI or bundled library and rejects added/modified libraries.
-UPSTREAM: v6.0.0 .github/workflows/build.yml builds glibc CLI directly and extracts libcronet.so only for purego builds. Archive SHA-256 pins unchanged.
-NOT RUN: Actual Hiddify release binary (network unavailable in test container), target VPS, ACME, live authentication, nftables runtime, systemd startup, external DMIT/GFW/app behavior.
+PASS: 20 regression tests (18 existing plus 2 permission/certificate tests).
+PASS: Exact directory modes under umask 077, using real filesystem permissions.
+PASS: Real unprivileged UID executes a test CLI and reads group-restricted files; previous mode 0700 is rejected, state remains private.
+PASS: Retained certificate verification with a local CA and real OpenSSL; mismatched DNS and private key are rejected.
+TARGET VPS REPORTED PASS (v2.0.2): DNS, actual pinned core ELF/version, BBR/FQ and ACME issuance. Service startup failed at EXEC with EACCES before config loading.
+NOT RUN FOR v2.0.3: Actual target systemd startup, Hiddify config/handshakes, nftables runtime, external DMIT/GFW/app behavior. The UID fixture does not reproduce SELinux or systemd sandboxing.
