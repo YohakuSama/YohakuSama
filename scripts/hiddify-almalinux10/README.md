@@ -1,6 +1,6 @@
 # Hiddify 私有部署脚本
 
-版本：2.0.1-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
+版本：2.0.2-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
 
 ## 部署
 
@@ -22,6 +22,10 @@ sudo python3 hiddify-private-deploy.py deploy
 ### 2.0.1 修复
 
 兼容 iproute2 地址列表中的空对象，统一 DNS 和防火墙接口地址解析。仍然严格验证公网 DNS 指向本机真实地址，不接受对端地址或 CDN 地址。
+
+### 2.0.2 修复
+
+按照 v6.0.0 官方 CLI 发布流水线识别发行包。glibc 版本无需强制附带 libcronet.so；如归档附带该库则校验并安装。安装前仍须验证上游归档 SHA-256、ELF 依赖及核心版本。运行期间验证实际安装文件，拒绝新增或篡改动态库。
 
 ## 客户端及维护
 

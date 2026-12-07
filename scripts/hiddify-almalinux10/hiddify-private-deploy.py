@@ -47,7 +47,7 @@ UPDATE_TIMER = "hiddify-private-security-update.timer"
 OWNED_UNITS = (SERVICE, TIMER, "hiddify-private-guard.service", RENEW_TIMER,
                "hiddify-private-renew.service", UPDATE_TIMER,
                "hiddify-private-security-update.service")
-INSTALLER_VERSION = "2.0.1-almalinux10"
+INSTALLER_VERSION = "2.0.2-almalinux10"
 TABLE = "hiddify_private"
 ETC = P("/etc/hiddify-private")
 OPT = P("/opt/hiddify-private")
@@ -388,6 +388,32 @@ def dns_preflight(domain):
     return ip, ipv6
 
 
+def release_payload(dest):
+    # v6.0.0 CLI packaging: glibc/musl build the core directly; purego may ship Cronet separately.
+    bins = [p for p in dest.rglob("hiddify-core") if p.is_file() and not p.is_symlink()]
+    require(len(bins) == 1, "Unexpected archive layout; cannot locate a unique hiddify-core binary.")
+    libs = list(dest.rglob("libcronet.so"))
+    require(len(libs) <= 1 and all(p.is_file() and not p.is_symlink() for p in libs),
+            "Unexpected or ambiguous Cronet library in the release archive.")
+    return bins[0], libs[0] if libs else None
+
+
+def check_core_runtime(binary, env):
+    # Run the loader check only after the upstream archive digest has been verified.
+    # A standalone CLI does not need a separately packaged Cronet shared library.
+    require(shutil.which("ldd"), "ldd is required to verify the core's ELF dependencies.")
+    result = run(["ldd", binary], check=False, env={**env, "LC_ALL": "C"}, timeout=30)
+    details = (result.stdout + "\n" + result.stderr).strip()
+    require("not found" not in details.lower(), "Unresolved core ELF dependency: " + details[-1500:])
+    require(result.returncode == 0 or details in {"not a dynamic executable", "statically linked"},
+            "Core ELF dependency check failed: " + details[-1500:])
+    result = run([binary, "version"], check=False, env=env, timeout=30)
+    require(result.returncode == 0, "Core version command failed: " + result.stderr.strip()[-1000:])
+    require(re.search(r"(?<![\d.])v?6\.0\.0(?![\d.])", result.stdout) is not None,
+            "Downloaded core does not report expected version 6.0.0.")
+    return result.stdout
+
+
 def download_core():
     arch, sha = ASSETS[os.uname().machine]
     asset = f"hiddify-core-linux-{arch}-glibc.tar.gz"
@@ -405,21 +431,21 @@ def download_core():
         with tarfile.open(archive, "r:gz") as tar:
             # Python 3.12+ safe extraction filter rejects escaping paths and unsafe links.
             tar.extractall(dest, filter="data")
-        bins = [p for p in dest.rglob("hiddify-core") if p.is_file()]
-        require(len(bins) == 1, "Unexpected archive layout; cannot locate a unique hiddify-core binary.")
-        require((bins[0].parent / "libcronet.so").is_file(), "Required libcronet.so is missing from archive.")
+        binary, cronet = release_payload(dest)
         OPT.mkdir(mode=0o755)
-        shutil.copy2(bins[0], BIN)
-        shutil.copy2(bins[0].parent / "libcronet.so", OPT / "libcronet.so", follow_symlinks=True)
+        shutil.copy2(binary, BIN)
         os.chmod(BIN, 0o755)
-        os.chmod(OPT / "libcronet.so", 0o644)
-    ver = run([BIN, "version"], env=core_env(), timeout=30).stdout
-    require(re.search(r"(?<![\d.])v?6\.0\.0(?![\d.])", ver) is not None,
-            "Downloaded core does not report expected version 6.0.0.")
+        if cronet is not None:
+            shutil.copy2(cronet, OPT / "libcronet.so")
+            os.chmod(OPT / "libcronet.so", 0o644)
+        info("Release payload: hiddify-core" + (" + libcronet.so" if cronet else " (standalone CLI)"))
+    ver = check_core_runtime(BIN, core_env())
+    check_pass("Core ELF dependencies and executable version")
     atomic_write(STATE / "core-version.txt", ver)
     write_json(STATE / "release.json", {"version": VERSION, "asset": asset, "archive_sha256": sha,
               "binary_sha256": hashlib.file_digest(BIN.open("rb"), "sha256").hexdigest(),
-              "library_sha256": hashlib.file_digest((OPT / "libcronet.so").open("rb"), "sha256").hexdigest()})
+              "library_sha256": hashlib.file_digest((OPT / "libcronet.so").open("rb"), "sha256").hexdigest()
+              if (OPT / "libcronet.so").is_file() else None})
     check_pass("Pinned Hiddify Core release and SHA-256")
 
 
@@ -555,12 +581,19 @@ def set_gate(closed):
 
 def verify_files():
     manifest = read_json(STATE / "release.json")
-    for p, expected, label in (
+    files = [
         (BIN, manifest["binary_sha256"], "Core binary"),
-        (OPT / "libcronet.so", manifest["library_sha256"], "Core library"),
         (ETC / "config.json", (STATE / "config.sha256").read_text().strip(), "Server config"),
         (ETC / "firewall.nft", (STATE / "firewall-file.sha256").read_text().strip(), "Firewall source file"),
-    ):
+    ]
+    library = OPT / "libcronet.so"
+    allowed = {BIN.name}
+    if manifest["library_sha256"] is not None:
+        files.append((library, manifest["library_sha256"], "Core library"))
+        allowed.add(library.name)
+    require({p.name for p in OPT.iterdir()} == allowed, "Unexpected or missing file in pinned core directory.")
+    for p, expected, label in files:
+        require(p.is_file() and not p.is_symlink(), label + " is missing or not a regular file.")
         with p.open("rb") as f:
             require(hashlib.file_digest(f, "sha256").hexdigest() == expected, label + " changed without revalidation.")
 
@@ -1218,7 +1251,6 @@ def benchmark(args):
     binary = P(args.core).expanduser().resolve()
     profile_path = P(args.profile).expanduser().resolve()
     require(binary.is_file() and os.access(binary, os.X_OK), "Supply an executable Linux Hiddify Core binary with --core.")
-    require((binary.parent / "libcronet.so").is_file(), "Keep libcronet.so alongside the core binary.")
     require(3 <= args.samples <= 100, "Samples must be between 3 and 100.")
     for url in [args.url] + ([args.download_url] if args.download_url else []):
         parsed = urlparse(url)
@@ -1228,8 +1260,7 @@ def benchmark(args):
     require([x.get("type") for x in profile.get("outbounds", [])] == ["vless", "hysteria2"]
             and [x.get("type") for x in profile.get("endpoints", [])] == ["awg"], "Use the generated unified client profile.")
     env = {**os.environ, "LD_LIBRARY_PATH": str(binary.parent)}
-    ver = run([binary, "version"], env=env).stdout
-    require(re.search(r"(?<![\d.])v?6\.0\.0(?![\d.])", ver), "Client benchmark requires pinned core v6.0.0.")
+    check_core_runtime(binary, env)
     names = ["TCP-XHTTP", "QUIC-Hysteria2", "UDP-AmneziaWG"]
     results = {name: [] for name in names}
     downloads = {name: [] for name in names}
@@ -1336,7 +1367,17 @@ def self_test():
         ("eth0", ipaddress.ip_address("8.8.8.8")),
         ("eth0", ipaddress.ip_address("2606:4700::1111"))],
         "iproute2 public address parsing regression")
-    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback, iproute2 address parsing.")
+    with tempfile.TemporaryDirectory(prefix="hiddify-payload-test-") as d:
+        root = P(d)
+        bundle = root / "release"
+        bundle.mkdir()
+        cli = bundle / "hiddify-core"
+        cli.touch()
+        require(release_payload(root) == (cli, None), "Standalone CLI archive rejected")
+        library = bundle / "libcronet.so"
+        library.touch()
+        require(release_payload(root) == (cli, library), "Bundled Cronet archive rejected")
+    print("PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback, iproute2 address parsing, release payload layout.")
     print("NOT TESTED: actual Hiddify binary, nftables parser, ACME, systemd, live authentication, external DMIT/GFW/app behavior.")
 
 
