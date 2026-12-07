@@ -1,0 +1,44 @@
+# Hiddify 私有部署脚本
+
+版本：2.0-almalinux10。目标系统：全新 AlmaLinux 10.x Minimal，SELinux Enforcing，systemd，原生公网 IPv4（可选原生 IPv6）。
+
+## 部署
+
+先将自有域名 A 记录直接解析至 VPS 公网 IPv4；启用 IPv6 时才设置对应 AAAA。服务商安全组需允许 TCP 80、443 和 UDP 443、51820，并保留 SSH。
+
+在 VPS 执行：
+
+```bash
+sudo dnf install -y git python3
+git clone --depth 1 https://github.com/YohakuSama/YohakuSama.git
+cd YohakuSama/scripts/hiddify-almalinux10
+sha256sum -c SHA256SUMS
+python3 hiddify-private-deploy.py self-test
+sudo python3 hiddify-private-deploy.py deploy
+```
+
+按提示输入域名和证书联系邮箱。脚本不使用第三方回落或公开订阅，不关闭 SELinux，也不替换内核。部署候选包括 VLESS XHTTP HTTP/2 TLS、AmneziaWG 和 Hysteria 2。固定核心发行版及校验值见源码。
+
+## 客户端及维护
+
+成功安装后，客户端配置在 `/root/hiddify-private-client.json`。通过自己的 SSH/SCP 私密传输后，在 Hiddify App 中从本地文件导入。不得提交配置、证书、私钥或认证信息至本公开仓库。
+
+```bash
+sudo hiddify-private-deploy status
+sudo hiddify-private-deploy audit
+sudo hiddify-private-deploy uninstall
+```
+
+audit 会暂时关闭代理公网端口并中断已有连接。卸载不移除系统依赖软件包。
+
+## 验收状态
+
+见 TEST-REPORT.txt。本版本已通过本地静态检查和模拟回归测试，尚未通过真实 AlmaLinux VPS、真实 Hiddify 握手、客户端导入和 GFW 线路测试。脚本自带离线 self-test 与目标 VPS 运行验收。独立模拟回归测试源文件未在此目录发布。
+
+DMIT 外部检测须在目标 VPS 部署后独立完成：
+https://abuse-team-cloudflare-reverse-proxy.dmit.com/
+
+若外部检测异常，立即停止并禁用服务：
+`sudo systemctl disable --now hiddify-private.service`
+
+不将本机自检视为 DMIT 合规或抗封锁能力的保证。

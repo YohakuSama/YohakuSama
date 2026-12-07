@@ -1,0 +1,21 @@
+AlmaLinux 10 deployment candidate v2.0 (2026-12-07)
+Python 3.13.5
+PASS: Python compilation (both scripts)
+PASS: offline config construction, shared credentials, AWG fields, key isolation, ACL, gate, input validation, no external fallback.
+NOT TESTED: actual Hiddify binary, nftables parser, ACME, systemd, live authentication, external DMIT/GFW/app behavior.
+test_idempotent_add (__main__.FirewalldTests.test_idempotent_add) ... ok
+test_missing_rule_detected (__main__.FirewalldTests.test_missing_rule_detected) ... ok
+test_partial_failure_rollback (__main__.FirewalldTests.test_partial_failure_rollback) ... ok
+test_preserve_existing_rules (__main__.FirewalldTests.test_preserve_existing_rules) ... ok
+test_stopped_firewalld_retains_ownership (__main__.FirewalldTests.test_stopped_firewalld_retains_ownership) ... ok
+test_zone_change_detected (__main__.FirewalldTests.test_zone_change_detected) ... ok
+test_gate_has_no_global_flush (__main__.UnitTests.test_gate_has_no_global_flush) ... ok
+test_unit_generation (__main__.UnitTests.test_unit_generation) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.022s
+
+OK
+CHECKED: release v6.0.0 and amd64/arm64 glibc SHA-256 values match official asset listing.
+CHECKED: EPEL certbot package and runtime/permanent firewalld operations documented upstream.
+NOT RUN: AlmaLinux DNF transactions, SELinux AVC checks, systemd service startup, nft kernel parser, actual binaries/handshakes, ACME, external DMIT or GFW tests.
