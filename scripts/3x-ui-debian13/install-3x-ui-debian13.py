@@ -2,7 +2,7 @@
 """Private 3x-ui deployment for a clean Debian 13 host.
 Pinned to MHSanaei/3x-ui v3.12.0 / Xray-core v26.11.9.
 No remote shell scripts, public admin panel, or public subscription endpoint.
-Installer revision 1.1.1. Source-reviewed; no completed end-to-end test is claimed.
+Installer revision 1.1.2. Source-reviewed; no completed end-to-end test is claimed.
 """
 import argparse
 import base64
@@ -18,6 +18,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -80,7 +81,7 @@ def say(message):
 def run(*argv, capture=False, quiet=False, check=True, timeout=180, input_text=None, cwd=None, diagnostic=False):
     # Command arguments may contain credentials. Never log full argv or secret output.
     try:
-        p = subprocess.run([str(a) for a in argv], input=input_text, text=True,
+        p = subprocess.run([str(a) for a in argv], input=input_text, text=True, encoding='utf-8', errors='replace',
                            stdout=subprocess.PIPE if capture or quiet else None,
                            stderr=subprocess.PIPE if capture or quiet else None,
                            timeout=timeout, cwd=cwd, env=ENV, check=False)
@@ -639,11 +640,19 @@ def verify_runtime_config(persisted, rows, blocks, xray):
 
 
 def tls_check(domain):
-    out = run('openssl','s_client','-connect','127.0.0.1:443','-servername',domain,
-              '-tls1_3','-alpn','h2','-verify_hostname',domain,'-verify_return_error',
-              '-CAfile','/etc/ssl/certs/ca-certificates.crt',capture=True,input_text='',timeout=15)
-    if 'ALPN protocol: h2' not in out or 'Verify return code: 0 (ok)' not in out:
-        raise InstallError('TCP TLS 1.3 / h2 handshake did not pass.')
+    # s_client can print binary HTTP/2 frames on stdout after the handshake.
+    # Use Python's TLS socket directly; never decode application data as text.
+    context = ssl.create_default_context(cafile='/etc/ssl/certs/ca-certificates.crt')
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(['h2'])
+    try:
+        with socket.create_connection(('127.0.0.1', 443), timeout=15) as raw:
+            with context.wrap_socket(raw, server_hostname=domain) as conn:
+                if conn.version() != 'TLSv1.3' or conn.selected_alpn_protocol() != 'h2':
+                    raise InstallError('TCP TLS 1.3 / h2 negotiation did not pass.')
+    except OSError as exc:
+        raise InstallError(f'TCP TLS handshake failed: {exc}') from None
 
 
 def install_units():
@@ -750,6 +759,7 @@ def main(args):
             stage='service startup checks'
             run('systemctl','restart','x-ui.service')
             verify_listeners()
+            stage='TLS handshake'
             tls_check(args.domain)
             # The live panel database must still contain the exact original credentials.
             panel=Panel(path); panel.login(username,password)
@@ -769,7 +779,7 @@ def main(args):
             put(RESULT/'panel.txt',f'URL: http://127.0.0.1:{PANEL_PORT}{path}\nUsername: {username}\nPassword: {password}\n')
             put(RESULT/'status.json',json_text({'panel_version':VERSION,'xray_version':XRAY_VERSION,
                 'domain':args.domain,'dns_addresses':sorted(map(str,dns)),
-                'installer_revision':'1.1.1','listeners':'started','tcp_tls_h2':'passed','runtime_config':'checked','end_to_end':'not tested',
+                'installer_revision':'1.1.2','listeners':'started','tcp_tls_h2':'passed','runtime_config':'checked','end_to_end':'not tested',
                 'private_destination_enforcement':'Xray routing and freedom finalRules; no independent kernel egress ACL',
                 'awg_engine':'3.1 with conservative 3.x header protection and PSK','awg_tunnel':'IPv4 only',
                 'public_subscription':False}))
@@ -790,7 +800,7 @@ def main(args):
             f.write(f'Failed stage: {stage}; {type(exc).__name__}\n')
             traceback.print_exc(file=f)
             try:
-                p=subprocess.run(['journalctl','-u','x-ui.service','-n','60','--no-pager'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=10)
+                p=subprocess.run(['journalctl','-u','x-ui.service','-n','60','--no-pager'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',timeout=10)
                 f.write(p.stdout)
             except Exception:
                 pass

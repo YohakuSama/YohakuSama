@@ -1,6 +1,6 @@
 # Private 3x-ui deployment on Debian 13
 
-Installer revision 1.1.1. Pinned 3x-ui v3.12.0 and bundled Xray-core v26.11.9, with release SHA-256 verification.
+Installer revision 1.1.2. Pinned 3x-ui v3.12.0 and bundled Xray-core v26.11.9, with release SHA-256 verification.
 
 ## Install
 
@@ -22,6 +22,10 @@ The default SSH port is 22. For a different existing SSH port, pass `--ssh-port 
 - Local-only management and relay listeners; Xray routing and freedom finalRules for destination restrictions (no independent kernel egress ACL).
 
 Client links and credentials are written to `/root/3x-ui-private/` with private permissions. Do not publish those files. Failure diagnostics are in `/root/3x-ui-install.log`. Issued certificates are retained on rollback.
+
+## Changes in 1.1.2
+
+Use Python's certificate-verifying TLS socket for the local TLS 1.3/h2 handshake instead of decoding `openssl s_client` output, which may contain binary HTTP/2 application data. Decode subprocess diagnostics with explicit UTF-8 and replacement of malformed bytes. Report listener checks and TLS checks as separate stages.
 
 ## Changes in 1.1.1
 
