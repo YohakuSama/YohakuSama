@@ -1,6 +1,6 @@
 # Private 3x-ui deployment on Debian 13
 
-Installer revision 1.1. Pinned 3x-ui v3.12.0 and bundled Xray-core v26.11.9, with release SHA-256 verification.
+Installer revision 1.1.1. Pinned 3x-ui v3.12.0 and bundled Xray-core v26.11.9, with release SHA-256 verification.
 
 ## Install
 
@@ -22,6 +22,10 @@ The default SSH port is 22. For a different existing SSH port, pass `--ssh-port 
 - Local-only management and relay listeners; Xray routing and freedom finalRules for destination restrictions (no independent kernel egress ACL).
 
 Client links and credentials are written to `/root/3x-ui-private/` with private permissions. Do not publish those files. Failure diagnostics are in `/root/3x-ui-install.log`. Issued certificates are retained on rollback.
+
+## Changes in 1.1.1
+
+Remove the invalid IPv4-mapped IPv6 CIDR (`::ffff:0:0/96`) from Xray rules. Xray normalizes mapped addresses to IPv4; the existing IPv4 deny rules still apply. Preserve credential-free routing template diagnostics in the root-only installer log.
 
 ## Verification status
 

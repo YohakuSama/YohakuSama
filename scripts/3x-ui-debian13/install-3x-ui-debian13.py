@@ -2,7 +2,7 @@
 """Private 3x-ui deployment for a clean Debian 13 host.
 Pinned to MHSanaei/3x-ui v3.12.0 / Xray-core v26.11.9.
 No remote shell scripts, public admin panel, or public subscription endpoint.
-Installer revision 1.1. Source-reviewed; no completed end-to-end test is claimed.
+Installer revision 1.1.1. Source-reviewed; no completed end-to-end test is claimed.
 """
 import argparse
 import base64
@@ -62,7 +62,9 @@ BLOCK = [
     '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
     '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24',
     '192.168.0.0/16', '192.88.99.0/24', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24',
-    '224.0.0.0/4', '240.0.0.0/4', '::/96', '::ffff:0:0/96',
+    # Xray normalizes IPv4-mapped IPv6 to IPv4 before CIDR parsing/matching.
+    # IPv4 deny ranges therefore cover those addresses; a mapped /96 is invalid.
+    '224.0.0.0/4', '240.0.0.0/4', '::/96',
     '64:ff9b::/96', '64:ff9b:1::/48', '100::/64', '2001::/23', '2001:db8::/32',
     '2002::/16', '3fff::/20', '5f00::/16', 'fc00::/7', 'fe80::/10', 'fec0::/10', 'ff00::/8',
 ]
@@ -75,7 +77,7 @@ def say(message):
     print('[3x-ui-private] ' + message, flush=True)
 
 
-def run(*argv, capture=False, quiet=False, check=True, timeout=180, input_text=None, cwd=None):
+def run(*argv, capture=False, quiet=False, check=True, timeout=180, input_text=None, cwd=None, diagnostic=False):
     # Command arguments may contain credentials. Never log full argv or secret output.
     try:
         p = subprocess.run([str(a) for a in argv], input=input_text, text=True,
@@ -85,7 +87,11 @@ def run(*argv, capture=False, quiet=False, check=True, timeout=180, input_text=N
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise InstallError(f'{Path(str(argv[0])).name}: {type(exc).__name__}') from None
     if check and p.returncode:
-        if not quiet and capture and p.stderr:
+        if diagnostic:
+            # Explicit opt-in for the pre-client, credential-free template test.
+            with LOG.open('a') as f:
+                f.write(((p.stdout or '') + '\n' + (p.stderr or ''))[-8000:] + '\n')
+        elif not quiet and capture and p.stderr:
             # Only use capture on commands that do not carry credentials.
             with LOG.open('a') as f:
                 f.write(p.stderr[-4000:] + '\n')
@@ -409,7 +415,7 @@ def harden_xray(panel, blocks, xray, tmp):
     config['log'] = {'access':'none','loglevel':'warning','dnsLog':False}
     pre = tmp/'xray-template.json'
     put(pre,json_text(config))
-    run(xray,'run','-test','-config',pre,cwd=APP,quiet=True)
+    run(xray,'run','-test','-config',pre,cwd=APP,quiet=True,diagnostic=True)
     panel.api('xray/update',{'xraySetting':json.dumps(config)},form=True)
     return config
 
@@ -688,7 +694,8 @@ def main(args):
     if any(run('systemctl','is-active','--quiet',u,check=False)==0 for u in ('firewalld.service','ufw.service')):
         raise InstallError('Another firewall manager is active; use one firewall manager.')
     say('DNS matches VPS; required ports are free.')
-    blocks = list(dict.fromkeys(BLOCK+[f'{a}/{a.max_prefixlen}' for a in sorted(local,key=lambda x:(x.version,int(x))) if not a.is_loopback]))
+    route_local = {a.ipv4_mapped if a.version == 6 and a.ipv4_mapped is not None else a for a in local}
+    blocks = list(dict.fromkeys(BLOCK+[f'{a}/{a.max_prefixlen}' for a in sorted(route_local,key=lambda x:(x.version,int(x))) if not a.is_loopback]))
     old_sysctl = {}
     owned = False
     stage = 'prepare'
@@ -762,7 +769,7 @@ def main(args):
             put(RESULT/'panel.txt',f'URL: http://127.0.0.1:{PANEL_PORT}{path}\nUsername: {username}\nPassword: {password}\n')
             put(RESULT/'status.json',json_text({'panel_version':VERSION,'xray_version':XRAY_VERSION,
                 'domain':args.domain,'dns_addresses':sorted(map(str,dns)),
-                'installer_revision':'1.1','listeners':'started','tcp_tls_h2':'passed','runtime_config':'checked','end_to_end':'not tested',
+                'installer_revision':'1.1.1','listeners':'started','tcp_tls_h2':'passed','runtime_config':'checked','end_to_end':'not tested',
                 'private_destination_enforcement':'Xray routing and freedom finalRules; no independent kernel egress ACL',
                 'awg_engine':'3.1 with conservative 3.x header protection and PSK','awg_tunnel':'IPv4 only',
                 'public_subscription':False}))
