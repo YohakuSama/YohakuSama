@@ -14,7 +14,7 @@ CLIENT=/root/mihomo-pq-client.yaml
 UNIT=/etc/systemd/system/mihomo-pq.service
 FWUNIT=/etc/systemd/system/mihomo-pq-egress.service
 HOOK=/etc/letsencrypt/renewal-hooks/deploy/mihomo-pq
-DOMAIN= EMAIL= CF= CERT= KEY= CHECK=0
+DOMAIN= EMAIL= CF= CERT= KEY= CHECK=0 VALIDATE_ONLY=0
 TMP= ARMED=0 TEST_PID= SENTINEL_PID=
 log() { printf '[mihomo-pq] %s\n' "$*"; }
 die() { printf '[mihomo-pq] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -25,17 +25,22 @@ Usage (Debian 13, root):
   bash install.sh --domain proxy.example.com --email you@example.com \
     --cloudflare-credentials /root/cloudflare.ini
   bash install.sh --domain proxy.example.com --cert /path/fullchain.pem --key /path/privkey.pem
+  bash install.sh --validate-only --domain proxy.example.com --email you@example.com
   bash install.sh --check
 
 Use a DNS-only A record pointing directly to this VPS; no AAAA for this IPv4 deployment.
 Allow TCP/443 and UDP/443 in the provider/host firewall; HTTP-01 also needs TCP/80.
 Cloudflare DNS-01 is optional and requires a restricted DNS-edit API token in a 0600 INI file.
 The script does not flush the host firewall, alter SSH, or replace existing services.
+Both protocols bind only to loopback during local tests, then to the verified public IPv4.
+--validate-only runs the local tests, removes the service/configuration and never opens public proxy listeners.
+It retains packages, the service account and any issued ACME certificate. HTTP-01 still requires TCP/80.
 A successful install writes /root/mihomo-pq-client.yaml (secret, mode 0600).
 The profile uses VLESS for general traffic and HY2 for UDP, with manual alternatives.
 Enable TUN in FlClash RS separately, and verify DNS routing and no unintended direct access.
 A hybrid-only QUIC probe checks server support; it does not enforce the TLS group on every client session.
-Do not flush the dedicated nftables table while the service is running. The script does not configure
+Do not flush the dedicated nftables table while the service is running. --check detects changes,
+but cannot prevent an external administrator or firewall manager from flushing rules. The script does not configure
 provider ingress rules or a bandwidth quota. Do not use it for public or unapproved proxy access.
 HELP
 }
@@ -45,14 +50,32 @@ cleanup() {
   set +e
   if [[ -n $TEST_PID ]]; then kill "$TEST_PID" 2>/dev/null; wait "$TEST_PID" 2>/dev/null; fi
   if [[ -n $SENTINEL_PID ]]; then kill "$SENTINEL_PID" 2>/dev/null; wait "$SENTINEL_PID" 2>/dev/null; fi
-  if (( rc != 0 && ARMED == 1 )); then
-    log 'Installation failed; stopping and removing only this installer\047s new service/configuration.'
+  if (( ARMED == 1 && (rc != 0 || VALIDATE_ONLY == 1) )); then
+    if (( rc == 0 )); then
+      log 'Validation-only completed; removing temporary service/configuration without opening public proxy listeners.'
+    else
+      log 'Installation failed; stopping and removing only the new service/configuration.'
+    fi
     systemctl disable --now "$NAME.service" >/dev/null 2>&1
+    # Do not remove the firewall while a server might still be running.
+    if [[ -e $UNIT ]]; then
+      systemctl daemon-reload >/dev/null 2>&1
+      local active mainpid
+      active=$(systemctl show -p ActiveState --value "$NAME.service" 2>/dev/null)
+      mainpid=$(systemctl show -p MainPID --value "$NAME.service" 2>/dev/null)
+      if [[ ! $active =~ ^(inactive|failed)$ || $mainpid != 0 ]]; then
+        log 'Unable to confirm service stopped. Retaining firewall and configuration; stop the service manually.' >&2
+        [[ -z $TMP ]] || rm -rf -- "$TMP"
+        exit 1
+      fi
+    fi
     systemctl stop "$NAME-egress.service" >/dev/null 2>&1
-    nft delete table inet mihomo_pq 2>/dev/null
-    rm -f -- "$UNIT" "$FWUNIT" "$BIN" "$CLIENT" "$HOOK"
-    rm -rf -- "$CONF" "$STATE"
-    systemctl daemon-reload >/dev/null 2>&1
+    if nft list table inet mihomo_pq >/dev/null 2>&1; then
+      nft delete table inet mihomo_pq || { log 'Failed to remove dedicated firewall table; preserving configuration.' >&2; [[ -z $TMP ]] || rm -rf -- "$TMP"; exit 1; }
+    fi
+    rm -f -- "$UNIT" "$FWUNIT" "$BIN" "$CLIENT" "$HOOK" || rc=1
+    rm -rf -- "$CONF" "$STATE" || rc=1
+    systemctl daemon-reload >/dev/null 2>&1 || rc=1
     log 'Packages, service account and any issued certificate are retained for a retry.'
   fi
   [[ -z $TMP ]] || rm -rf -- "$TMP"
@@ -65,6 +88,7 @@ while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --check) CHECK=1; shift ;;
+    --validate-only) VALIDATE_ONLY=1; shift ;;
     --domain|--email|--cloudflare-credentials|--cert|--key)
       (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "Missing value for $1"
       case "$1" in
@@ -75,6 +99,7 @@ while (($#)); do
     *) die "Unknown option: $1" ;;
   esac
 done
+(( CHECK == 0 || VALIDATE_ONLY == 0 )) || die '--check and --validate-only cannot be combined.'
 [[ $EUID == 0 ]] || die 'Run as root (sudo bash install.sh ...).'
 [[ $(cat /proc/1/comm) == systemd ]] || die 'A running systemd host is required.'
 # shellcheck disable=SC1091
@@ -85,31 +110,39 @@ exec 9>/run/lock/mihomo-pq-install.lock
 flock -n 9 || die 'Another install/check is running.'
 TMP=$(mktemp -d /tmp/mihomo-pq.XXXXXXXX)
 probe_quic() {
-  local d=$1 result=$TMP/quic.log rc=0
-  timeout 20 openssl s_client -quic -connect 127.0.0.1:443 -servername "$d" \
+  local d=$1 addr=$2 result=$TMP/quic.log rc=0
+  timeout 20 openssl s_client -quic -connect "$addr:443" -servername "$d" \
     -alpn h3 -groups X25519MLKEM768 -verify_hostname "$d" -verify_return_error \
     -CAfile /etc/ssl/certs/ca-certificates.crt -brief -no_ign_eof </dev/null >"$result" 2>&1 || rc=$?
-  if ! grep -Fxq 'Verification: OK' "$result" || ! grep -Fxq 'Negotiated TLS1.3 group: X25519MLKEM768' "$result"; then
+  if ! grep -Fxq 'Verification: OK' "$result" || ! grep -Fxq 'Protocol version: TLSv1.3' "$result" ||
+     ! grep -Fxq 'Negotiated TLS1.3 group: X25519MLKEM768' "$result"; then
     cat "$result" >&2; die "Hybrid-only QUIC handshake not verified (exit $rc)."
   fi
   [[ $rc == 0 || $rc == 124 ]] || { cat "$result" >&2; die "QUIC probe failed (exit $rc)."; }
   log 'QUIC probe verified trusted certificate and X25519MLKEM768.'
 }
 listeners_ok() {
-  local pid
+  local pid addr=$1
   pid=$(systemctl show -p MainPID --value "$NAME.service")
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
-  ss -H -ltnp "( sport = :443 )" | grep -F "pid=$pid," >/dev/null &&
-    ss -H -lunp "( sport = :443 )" | grep -F "pid=$pid," >/dev/null
+  # Require exactly one TCP and one UDP listener on the intended IPv4, owned by this process.
+  ss -H -ltnp '( sport = :443 )' | awk -v bind="$addr:443" -v pid="$pid" '
+    {n++; if ($4==bind && index($0,"pid=" pid ",")) ok++} END{exit !(n==1 && ok==1)}' &&
+    ss -H -lunp '( sport = :443 )' | awk -v bind="$addr:443" -v pid="$pid" '
+    {n++; if ($4==bind && index($0,"pid=" pid ",")) ok++} END{exit !(n==1 && ok==1)}'
+}
+verify_guard() {
+  [[ -s $CONF/egress.expected ]] || die 'Missing expected egress rules.'
+  nft -nn list table inet mihomo_pq >"$TMP/egress-check" || die 'Egress table missing; stop the service.'
+  cmp -s "$CONF/egress.expected" "$TMP/egress-check" || die 'Egress rules differ from the installed rules; stop the service.'
 }
 if (( CHECK )); then
-  [[ -s $CONF/domain && -x $BIN ]] || die 'Not installed.'
+  [[ -s $CONF/domain && -s $CONF/address && -x $BIN ]] || die 'Not installed or missing installation metadata.'
   systemctl is-active --quiet "$NAME.service" || die 'Mihomo is not active.'
   systemctl is-active --quiet "$NAME-egress.service" || die 'Egress guard is not active.'
-  nft list chain inet mihomo_pq output >"$TMP/egress-check" || die 'Egress chain missing.'
-  grep -F "skuid " "$TMP/egress-check" >/dev/null || die 'Egress UID rules missing.'
-  listeners_ok || die 'Expected Mihomo-owned TCP/UDP listeners missing.'
-  probe_quic "$(cat "$CONF/domain")"
+  verify_guard
+  listeners_ok "$(cat "$CONF/address")" || die 'Expected Mihomo-owned TCP/UDP listeners missing.'
+  probe_quic "$(cat "$CONF/domain")" "$(cat "$CONF/address")"
   log 'Local checks passed; remote Concord/TUN and ISP reachability still require device testing.'
   exit 0
 fi
@@ -137,8 +170,8 @@ esac
 log 'Installing prerequisites (no distribution upgrade).'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gzip openssl certbot nftables iproute2 python3 python3-yaml bind9-dnsutils util-linux
-if [[ -n $CF ]]; then apt-get install -y --no-install-recommends python3-certbot-dns-cloudflare; fi
+apt-get install -y --no-upgrade --no-install-recommends ca-certificates curl gzip openssl certbot nftables iproute2 python3 python3-yaml bind9-dnsutils util-linux
+if [[ -n $CF ]]; then apt-get install -y --no-upgrade --no-install-recommends python3-certbot-dns-cloudflare; fi
 [[ -z $(ss -H -ltn '( sport = :443 )') && -z $(ss -H -lun '( sport = :443 )') ]] || die 'TCP or UDP port 443 already in use.'
 if nft list table inet mihomo_pq >/dev/null 2>&1; then die 'Existing mihomo_pq nftables table; refusing to replace it.'; fi
 # A direct IPv4 address is required, not a CDN proxy or stale AAAA record.
@@ -193,8 +226,8 @@ uid, password = str(uuid.uuid4()), secrets.token_hex(32)
 blocked4 = ['0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16','172.16.0.0/12','192.0.0.0/24','192.0.2.0/24','192.88.99.0/24','192.168.0.0/16','198.18.0.0/15','198.51.100.0/24','203.0.113.0/24','224.0.0.0/3','168.63.129.16/32',ip+'/32']
 server = {'mode':'rule','log-level':'warning','allow-lan':False,'ipv6':False,
           'dns':{'enable':True,'ipv6':False,'enhanced-mode':'redir-host','default-nameserver':['1.1.1.1','9.9.9.9'],'nameserver':['https://1.1.1.1/dns-query','https://9.9.9.9/dns-query']},
-          'listeners':[{'name':'vless-pq','type':'vless','listen':'0.0.0.0','port':443,'users':[{'username':'owner','uuid':uid}], 'decryption':'mlkem768x25519plus.native.0s.'+fields['Seed'],'allow-insecure':False},
-                       {'name':'hy2-pq','type':'hysteria2','listen':'0.0.0.0','port':443,'users':{'owner':password},'ignore-client-bandwidth':True,'bbr-profile':'standard','masquerade':'','alpn':['h3'],'certificate':'/etc/mihomo-pq/tls/fullchain.pem','private-key':'/etc/mihomo-pq/tls/privkey.pem'}],
+          'listeners':[{'name':'vless-pq','type':'vless','listen':ip,'port':443,'users':[{'username':'owner','uuid':uid}], 'decryption':'mlkem768x25519plus.native.0s.'+fields['Seed'],'allow-insecure':False},
+                       {'name':'hy2-pq','type':'hysteria2','listen':ip,'port':443,'users':{'owner':password},'ignore-client-bandwidth':True,'bbr-profile':'standard','masquerade':'','alpn':['h3'],'certificate':'/etc/mihomo-pq/tls/fullchain.pem','private-key':'/etc/mihomo-pq/tls/privkey.pem'}],
           'rules':['DOMAIN,localhost,REJECT','DOMAIN-SUFFIX,local,REJECT','DST-PORT,25,REJECT']+['IP-CIDR,'+n+',REJECT' for n in blocked4]+['IP-CIDR6,::/0,REJECT','MATCH,DIRECT']}
 vless={'name':'VLESS-PQ','type':'vless','server':ip,'port':443,'uuid':uid,'network':'tcp','tls':False,'udp':True,'packet-encoding':'xudp','encryption':'mlkem768x25519plus.native.1rtt.'+fields['Client']}
 hy2={'name':'HY2-PQ','type':'hysteria2','server':ip,'port':443,'password':password,'sni':domain,'skip-cert-verify':False,'alpn':['h3'],'udp':True,'bbr-profile':'standard'}
@@ -210,7 +243,8 @@ client={'mode':'rule','log-level':'warning','allow-lan':False,'ipv6':False,'mixe
 # A separate, loopback-only client tests the actual pinned binary and both authenticators.
 nodes=[dict(vless,server='127.0.0.1'),dict(hy2,server='127.0.0.1'),dict(vless,name='BAD-VLESS',server='127.0.0.1',uuid=str(uuid.uuid4())),dict(hy2,name='BAD-HY2',server='127.0.0.1',password=secrets.token_hex(32))]
 test={'mode':'rule','log-level':'warning','ipv6':False,'allow-lan':False,'proxies':nodes,'listeners':[{'name':'test-'+str(i),'type':'mixed','listen':'127.0.0.1','port':17891+i,'proxy':n['name'],'udp':True} for i,n in enumerate(nodes)],'rules':['MATCH,REJECT']}
-for name, obj in [('server.yaml',server),('client.yaml',client),('test.yaml',test)]:
+stage = dict(server, listeners=[dict(x, listen='127.0.0.1') for x in server['listeners']])
+for name, obj in [('server.yaml',server),('stage.yaml',stage),('client.yaml',client),('test.yaml',test)]:
     p.joinpath(name).write_text(yaml.safe_dump(obj,sort_keys=False))
 p.joinpath('blocked4').write_text(', '.join(blocked4))
 PY
@@ -226,8 +260,10 @@ install -m 0755 "$TMP/mihomo" "$BIN"
 install -d -m 0750 -o root -g "$NAME" "$CONF" "$CONF/tls"
 install -m 0640 -o root -g "$NAME" "$CERT" "$CONF/tls/fullchain.pem"
 install -m 0640 -o root -g "$NAME" "$KEY" "$CONF/tls/privkey.pem"
-install -m 0640 -o root -g "$NAME" "$TMP/server.yaml" "$CONF/config.yaml"
+install -m 0640 -o root -g "$NAME" "$TMP/stage.yaml" "$CONF/config.yaml"
+install -m 0640 -o root -g "$NAME" "$TMP/server.yaml" "$CONF/config.public.yaml"
 printf '%s\n' "$DOMAIN" >"$CONF/domain"
+printf '%s\n' "$IP" >"$CONF/address"
 cat >"$CONF/egress.nft" <<NFT
 # Only this service UID; never flush the host ruleset.
 table inet mihomo_pq
@@ -251,9 +287,11 @@ Description=Mihomo PQ dedicated egress guard
 After=nftables.service
 Before=mihomo-pq.service
 PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 [Service]
 Type=oneshot
 ExecStart=/usr/sbin/nft -f /etc/mihomo-pq/egress.nft
+ExecReload=/usr/sbin/nft -f /etc/mihomo-pq/egress.nft
 RemainAfterExit=yes
 UNITFILE
 cat >"$UNIT" <<'UNITFILE'
@@ -294,19 +332,25 @@ WantedBy=multi-user.target
 UNITFILE
 chmod 0644 "$UNIT" "$FWUNIT"
 install -d -m 0700 -o "$NAME" -g "$NAME" /var/lib/mihomo-pq
-runuser -u "$NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Server configuration rejected.'
+runuser -u "$NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Loopback server configuration rejected.'
+runuser -u "$NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.public.yaml" || die 'Public server configuration rejected.'
 mkdir -m 0700 "$TMP/client-state" "$TMP/test-state"
 "$BIN" -t -d "$TMP/client-state" -f "$TMP/client.yaml" || die 'Client configuration rejected by Mihomo.'
 "$BIN" -t -d "$TMP/test-state" -f "$TMP/test.yaml" || die 'Local test configuration rejected.'
 systemctl daemon-reload
+systemctl start "$NAME-egress.service"
+nft -nn list table inet mihomo_pq >"$CONF/egress.expected" || die 'Cannot capture installed guard.'
+[[ -s $CONF/egress.expected ]] || die 'Empty egress rules.'
+log 'Starting loopback-only validation; public proxy listeners remain closed.'
 systemctl start "$NAME.service"
 for _ in {1..20}; do
-  if listeners_ok; then break; fi
+  if listeners_ok 127.0.0.1; then break; fi
   sleep 1
 done
 systemctl is-active --quiet "$NAME.service" || die 'Server startup failed; check journalctl -u mihomo-pq.'
-listeners_ok || die 'Expected Mihomo-owned listeners did not start.'
-probe_quic "$DOMAIN"
+listeners_ok 127.0.0.1 || die 'Expected loopback-only Mihomo listeners did not start.'
+verify_guard
+probe_quic "$DOMAIN" 127.0.0.1
 log 'Testing real local authenticated connections and rejected credentials.'
 for port in 17891 17892 17893 17894; do
   [[ -z $(ss -H -ltn "( sport = :$port )") && -z $(ss -H -lun "( sport = :$port )") ]] || die "Local test port $port is occupied."
@@ -325,7 +369,7 @@ for port in 17891 17892; do
   curl --noproxy '' --proxy "http://127.0.0.1:$port" --fail --silent --show-error --connect-timeout 10 --max-time 30 https://example.com/ >/dev/null || die "Authenticated TCP relay test failed on $port."
 done
 for port in 17893 17894; do
-  if curl --noproxy '' --proxy "http://127.0.0.1:$port" --fail --silent --connect-timeout 5 --max-time 10 https://example.com/ >/dev/null 2>&1; then die "Invalid credentials accepted on $port."; fi
+  if curl --noproxy '' --proxy "socks5h://127.0.0.1:$port" --silent --connect-timeout 5 --max-time 10 https://example.com/ >/dev/null 2>&1; then die "Invalid credentials accepted on $port."; fi
 done
 log 'Checking that authenticated users cannot reach a local service.'
 [[ -z $(ss -H -ltn '( sport = :17901 )') ]] || die 'Local guard test port 17901 is occupied.'
@@ -338,9 +382,13 @@ for _ in {1..10}; do
   sleep 1
 done
 grep -Fxq 'mihomo-private-target-test' "$TMP/sentinel-response" || die 'Private target test fixture failed.'
+if runuser -u "$NAME" -- curl --noproxy '*' --silent --connect-timeout 3 --max-time 5 http://127.0.0.1:17901/ >/dev/null 2>&1; then
+  die 'Kernel egress guard allowed a new service-UID connection to loopback.'
+fi
 for port in 17891 17892; do
-  if curl --noproxy '' --proxy "http://127.0.0.1:$port" --fail --silent --connect-timeout 5 --max-time 10 http://127.0.0.1:17901/ >/dev/null 2>&1; then die "Private target accepted on $port."; fi
+  if curl --noproxy '' --proxy "socks5h://127.0.0.1:$port" --silent --connect-timeout 5 --max-time 10 http://127.0.0.1:17901/ >/dev/null 2>&1; then die "Private target accepted on $port."; fi
 done
+[[ $(grep -c 'GET / HTTP/' "$TMP/sentinel.log") == 1 ]] || die 'Unexpected request reached private sentinel.'
 kill "$SENTINEL_PID"; wait "$SENTINEL_PID" || true; SENTINEL_PID=
 log 'Testing real UDP relay over both encrypted protocols.'
 python3 - <<'PYUDP'
@@ -401,12 +449,38 @@ for port in (17891, 17892):
             last = exc
     else:
         raise SystemExit(f'UDP relay failed on {port}: {last}')
+# Bad credentials must not return a usable DNS response via the UDP relay either.
+for port in (17893, 17894):
+    try:
+        dns_test(port, '1.1.1.1')
+    except (OSError, ValueError, struct.error):
+        pass
+    else:
+        raise SystemExit(f'Invalid credentials accepted for UDP on {port}')
 PYUDP
 # Repeat the positive TCP checks after negative and UDP tests; a dead listener is not a pass.
 for port in 17891 17892; do
   curl --noproxy '' --proxy "http://127.0.0.1:$port" --fail --silent --show-error --connect-timeout 10 --max-time 30 https://example.com/ >/dev/null || die "Final authenticated TCP relay test failed on $port."
 done
 kill "$TEST_PID"; wait "$TEST_PID" || true; TEST_PID=
+verify_guard
+if (( VALIDATE_ONLY )); then
+  log 'Local protocol, authentication, private-target and hybrid QUIC checks passed.'
+  log 'Validation-only: no public proxy service or client profile will be left behind.'
+  exit 0
+fi
+log 'Local validation passed; activating the public IPv4 listeners.'
+systemctl stop "$NAME.service"
+mv -f "$CONF/config.public.yaml" "$CONF/config.yaml"
+systemctl start "$NAME.service"
+for _ in {1..20}; do
+  if listeners_ok "$IP"; then break; fi
+  sleep 1
+done
+systemctl is-active --quiet "$NAME.service" || die 'Public server startup failed.'
+listeners_ok "$IP" || die 'Expected public IPv4 listeners did not start.'
+verify_guard
+probe_quic "$DOMAIN" "$IP"
 # Renew only the selected ACME lineage. For external certificates, replace both files and restart manually.
 if [[ -n ${LINEAGE:-} ]]; then
   install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
@@ -415,8 +489,9 @@ if [[ -n ${LINEAGE:-} ]]; then
 set -euo pipefail
 umask 077
 conf=/etc/mihomo-pq
-[[ -r $conf/domain ]] || exit 0
+[[ -r $conf/domain && -r $conf/address ]] || exit 0
 domain=$(cat "$conf/domain")
+addr=$(cat "$conf/address")
 [[ ${RENEWED_LINEAGE:-} == "/etc/letsencrypt/live/mihomo-pq-$domain" ]] || exit 0
 openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt -untrusted "$RENEWED_LINEAGE/fullchain.pem" -verify_hostname "$domain" "$RENEWED_LINEAGE/fullchain.pem" >/dev/null
 openssl x509 -in "$RENEWED_LINEAGE/fullchain.pem" -noout -checkend 86400 >/dev/null
@@ -451,11 +526,12 @@ if [[ $was_active == 1 ]]; then
   sleep 2
   systemctl is-active --quiet mihomo-pq.service
   rc=0
-  timeout 20 openssl s_client -quic -connect 127.0.0.1:443 -servername "$domain" \
+  timeout 20 openssl s_client -quic -connect "$addr:443" -servername "$domain" \
     -alpn h3 -groups X25519MLKEM768 -verify_hostname "$domain" -verify_return_error \
     -CAfile /etc/ssl/certs/ca-certificates.crt -brief -no_ign_eof </dev/null >"$tmp/probe.log" 2>&1 || rc=$?
   [[ $rc == 0 || $rc == 124 ]]
   grep -Fxq 'Verification: OK' "$tmp/probe.log"
+  grep -Fxq 'Protocol version: TLSv1.3' "$tmp/probe.log"
   grep -Fxq 'Negotiated TLS1.3 group: X25519MLKEM768' "$tmp/probe.log"
 fi
 changed=0
