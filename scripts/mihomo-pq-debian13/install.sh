@@ -109,17 +109,27 @@ mkdir -p /run/lock
 exec 9>/run/lock/mihomo-pq-install.lock
 flock -n 9 || die 'Another install/check is running.'
 TMP=$(mktemp -d /tmp/mihomo-pq.XXXXXXXX)
+quic_result_ok() {
+  local result=$1 rc=$2
+  # Fresh QUIC connection, no PSK or saved session; -groups specifies the sole
+  # allowed group. QUIC uses TLS 1.3, but OpenSSL 3.5 -brief prints QUICv1
+  # instead of TLSv1.3 and may omit the negotiated TLS group entirely.
+  [[ $rc == 0 ]] || return 1
+  grep -Fxq 'CONNECTION ESTABLISHED' "$result" || return 1
+  grep -Fxq 'Protocol version: QUICv1' "$result" || return 1
+  grep -Fxq 'Verification: OK' "$result" || return 1
+  # If a newer OpenSSL reports the group explicitly, reject any mismatch.
+  awk '/^Negotiated TLS1\.3 group:/ && $0 != "Negotiated TLS1.3 group: X25519MLKEM768" {bad=1} END {exit bad}' "$result"
+}
 probe_quic() {
   local d=$1 addr=$2 result=$TMP/quic.log rc=0
   timeout 20 openssl s_client -quic -connect "$addr:443" -servername "$d" \
     -alpn h3 -groups X25519MLKEM768 -verify_hostname "$d" -verify_return_error \
     -CAfile /etc/ssl/certs/ca-certificates.crt -brief -no_ign_eof </dev/null >"$result" 2>&1 || rc=$?
-  if ! grep -Fxq 'Verification: OK' "$result" || ! grep -Fxq 'Protocol version: TLSv1.3' "$result" ||
-     ! grep -Fxq 'Negotiated TLS1.3 group: X25519MLKEM768' "$result"; then
+  if ! quic_result_ok "$result" "$rc"; then
     cat "$result" >&2; die "Hybrid-only QUIC handshake not verified (exit $rc)."
   fi
-  [[ $rc == 0 || $rc == 124 ]] || { cat "$result" >&2; die "QUIC probe failed (exit $rc)."; }
-  log 'QUIC probe verified trusted certificate and X25519MLKEM768.'
+  log 'QUIC probe verified trusted certificate with the sole offered group X25519MLKEM768.'
 }
 listeners_ok() {
   local pid addr=$1
@@ -498,10 +508,10 @@ probe_quic "$DOMAIN" "$IP"
 # Renew only the selected ACME lineage. For external certificates, replace both files and restart manually.
 if [[ -n ${LINEAGE:-} ]]; then
   install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
-  cat >"$HOOK" <<'RENEW'
-#!/bin/bash
-set -euo pipefail
-umask 077
+  {
+    printf '%s\n' '#!/bin/bash' 'set -euo pipefail' 'umask 077'
+    declare -f quic_result_ok
+    cat <<'RENEW'
 conf=/etc/mihomo-pq
 [[ -r $conf/domain && -r $conf/address ]] || exit 0
 domain=$(cat "$conf/domain")
@@ -543,13 +553,11 @@ if [[ $was_active == 1 ]]; then
   timeout 20 openssl s_client -quic -connect "$addr:443" -servername "$domain" \
     -alpn h3 -groups X25519MLKEM768 -verify_hostname "$domain" -verify_return_error \
     -CAfile /etc/ssl/certs/ca-certificates.crt -brief -no_ign_eof </dev/null >"$tmp/probe.log" 2>&1 || rc=$?
-  [[ $rc == 0 || $rc == 124 ]]
-  grep -Fxq 'Verification: OK' "$tmp/probe.log"
-  grep -Fxq 'Protocol version: TLSv1.3' "$tmp/probe.log"
-  grep -Fxq 'Negotiated TLS1.3 group: X25519MLKEM768' "$tmp/probe.log"
+  quic_result_ok "$tmp/probe.log" "$rc" || { cat "$tmp/probe.log" >&2; exit 1; }
 fi
 changed=0
 RENEW
+  } >"$HOOK"
   chmod 0750 "$HOOK"
   systemctl enable --now certbot.timer
 fi
