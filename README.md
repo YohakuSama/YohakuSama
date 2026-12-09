@@ -6,11 +6,11 @@ Target: Fedora 45 Kinoite x86_64 on AMD Zen 4, including Ryzen 9 7945HX and NVID
 
 ## Current integration
 
-- Base: CachyOS Linux 7.3.7, tag `cachyos-7.3.7-2` (exact commit locked).
+- Base: CachyOS Linux 7.3.8, tag `cachyos-7.3.8-1` (exact commit locked).
 - Fedora packaging: CachyOS COPR RPM spec, local snapshots with verified Git blob identifiers.
 - Zen 4: `CONFIG_MZEN4=y` selects the kernel's actual `-march=znver4` implementation. Not merely x86-64-v3.
 - BORE, 1000 Hz, sched_ext; default GCC candidate, optional LLVM ThinLTO profile.
-- OGC: `v7.3.6-ogc1` CPU grouping / managed IRQ stability fix. The original `lib/group_cpus.c` blob is identical in the upstream 7.3.6 baseline and CachyOS 7.3.7. The selected OGC version is vendored as a byte-exact snapshot; CI constructs and tests a single patch against that preimage.
+- OGC: `v7.3.6-ogc5` CPU grouping / managed IRQ stability fix. The original `lib/group_cpus.c` blob is identical in the upstream 7.3.6 baseline and CachyOS 7.3.8. The selected OGC version is vendored as a byte-exact snapshot; CI constructs and tests a single patch against that preimage.
 - Shared changes: the OGC and CachyOS versions of `arch/x86/kernel/tsc_sync.c` and `drivers/gpu/drm/drm_atomic_uapi.c` have identical Git blobs. They are already present; no second patch.
 - Exclude unrelated handheld-specific patches. No wholesale DRM, USB, HID or IOMMU overwrite. In particular, Logitech G920 force-feedback has different implementations; the newer CachyOS xHCI core also has a different preimage. Those need independent review, not file replacement.
 - SELinux, Btrfs, OverlayFS, dm-crypt, dm-verity, fs-verity, EFI, signed-module enforcement, integrity lockdown and trusted keyring configuration are explicit build gates.
@@ -36,7 +36,7 @@ GitHub Actions is configured to audit both profiles, then compile the GCC candid
 
 ## AMD TSC synchronization
 
-The locked CachyOS 7.3.7 source already includes the directsync path. For the Lenovo Ryzen 9 7945HX TSC warp/HPET fallback issue, see the machine-local kernel arguments in [UPDATE.md](UPDATE.md). No global forced clocksource or disabled watchdog. Future source refreshes check the directsync path and the updater checks preservation of explicitly enabled arguments.
+The locked CachyOS 7.3.8 source already includes the directsync path. For the Lenovo Ryzen 9 7945HX TSC warp/HPET fallback issue, see the machine-local kernel arguments in [UPDATE.md](UPDATE.md). No global forced clocksource or disabled watchdog. Future source refreshes check the directsync path and the updater checks preservation of explicitly enabled arguments.
 
 ## Update tools and validation status
 
@@ -64,4 +64,4 @@ Kernel code/patches retain their upstream GPL-2.0 and other original notices. Th
 
 ## 中文状态
 
-本分支已经选定 CachyOS 7.3.7 为基础，加入 OGC 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。首次实机已完成 Secure Boot 签名启动、NVIDIA Open 加载和短时 CPU/GPU 测试。更新工具仍待实机升级与回退验证，不能将候选构建当作正式发布。保留已验证的 Fedora 与 Yohaku 回退部署。
+本分支已经选定 CachyOS 7.3.8 为基础，加入 OGC v7.3.6-ogc5 的 CPU 中断分组修复，配置 Zen 4、BORE 和签名强制校验。第一批只使用经过源文件哈希核对的改动；不把两套内核的大补丁叠加。GCC 用于首次构建，LLVM ThinLTO 保留为可选配置。首次实机已完成 Secure Boot 签名启动、NVIDIA Open 加载和短时 CPU/GPU 测试。更新工具仍待实机升级与回退验证，不能将候选构建当作正式发布。保留已验证的 Fedora 与 Yohaku 回退部署。

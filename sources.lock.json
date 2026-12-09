@@ -2,52 +2,52 @@
   "schema": 1,
   "release": "0.1.0-dev",
   "kernel": {
-    "version": "7.3.7",
+    "version": "7.3.8",
     "repository": "https://github.com/CachyOS/linux.git",
-    "ref": "cachyos-7.3.7-2",
-    "commit": "d2e2a834539494377adfb9a0233624d9b6843946"
+    "ref": "cachyos-7.3.8-1",
+    "commit": "6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7"
   },
   "ogc": {
     "repository": "https://github.com/OpenGamingCollective/linux",
-    "ref": "v7.3.6-ogc1",
-    "commit": "609324245eb59f1b43e91dfaffe47297caf65e41",
+    "ref": "v7.3.6-ogc5",
+    "commit": "6795258ab2917fa00c0d8971fc3e39dbaf866ef5",
     "stable_base": "1a0388846138eda9f6eb4258ff227a223afc2f52",
     "selected_path": "lib/group_cpus.c"
   },
   "files": {
     "sources/cachyos-kernel.spec": {
       "repository": "CachyOS/copr-linux-cachyos",
-      "ref": "f90c822a6ded376ec33652298e1840d8518047dd",
+      "ref": "60470fa66fc0e29ccb0e918a521adf5cf466b798",
       "path": "sources/kernel-cachyos-bore/kernel-cachyos.spec",
-      "blob": "a785c045984ad9a1d47426fe2fbae13bdb8b1e2d"
+      "blob": "d57913cb4846af528af61eb6d28e999536184338"
     },
     "sources/cachyos.config": {
       "repository": "CachyOS/linux-cachyos",
-      "ref": "0427c3b54b4d1625ca76e41764ad1741f19e5a52",
+      "ref": "af447515c8989b02d1544c76bb1cdfdbe09a0946",
       "path": "linux-cachyos/config",
       "blob": "28c6134552e11786b3ac0076690ff07910649a64"
     },
     "sources/bore.patch": {
       "repository": "CachyOS/kernel-patches",
-      "ref": "master",
+      "ref": "60397cf2e2c4ea91f97213d9afaa78f9d76c5505",
       "path": "7.3/sched/0001-bore-cachy.patch",
       "blob": "7f4a04e21efc5dc33ef8d1db490cbd75e8ce6c61"
     },
     "sources/dkms-clang.patch": {
       "repository": "CachyOS/kernel-patches",
-      "ref": "master",
+      "ref": "60397cf2e2c4ea91f97213d9afaa78f9d76c5505",
       "path": "7.3/misc/dkms-clang.patch",
       "blob": "5dee506a3489e939f3df30938d6f4966ac665b8e"
     },
     "sources/group_cpus.c.before": {
       "repository": "CachyOS/linux",
-      "ref": "d2e2a834539494377adfb9a0233624d9b6843946",
+      "ref": "6cbeb8c5e34e49a3b4c59e9c9e80cc45d7e0d5a7",
       "path": "lib/group_cpus.c",
       "blob": "e6e18d7a49bba6775e5984db681637c826ef1dec"
     },
     "sources/group_cpus.c.ogc": {
       "repository": "OpenGamingCollective/linux",
-      "ref": "609324245eb59f1b43e91dfaffe47297caf65e41",
+      "ref": "6795258ab2917fa00c0d8971fc3e39dbaf866ef5",
       "path": "lib/group_cpus.c",
       "blob": "3c2229feb9c3d20546d1845cd6dbed518a1236b6"
     }
@@ -61,5 +61,6 @@
       "path": "drivers/gpu/drm/drm_atomic_uapi.c",
       "blob": "6ca4b369eced6a000fb706c8919be77b728ca424"
     }
-  ]
+  ],
+  "rpm_release": 1
 }

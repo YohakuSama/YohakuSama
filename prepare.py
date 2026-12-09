@@ -130,7 +130,7 @@ def main():
     patch = "".join(difflib.unified_diff(before.decode().splitlines(keepends=True), after.decode().splitlines(keepends=True), fromfile="a/" + OGC_PATH, tofile="b/" + OGC_PATH)).encode()
     patch_path = top / "SOURCES/ogc-group-cpus.patch"
     patch_path.write_bytes(patch)
-    # Apply to a byte-for-byte snapshot of the actual CachyOS 7.3.7 preimage.
+    # Apply to a byte-for-byte snapshot of the actual CachyOS 7.3.8 preimage.
     with tempfile.TemporaryDirectory(prefix="yohaku-patch-test-") as temp:
         path = Path(temp) / OGC_PATH
         path.parent.mkdir(parents=True)
