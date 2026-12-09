@@ -131,6 +131,13 @@ listeners_ok() {
     ss -H -lunp '( sport = :443 )' | awk -v bind="$addr:443" -v pid="$pid" '
     {n++; if ($4==bind && index($0,"pid=" pid ",")) ok++} END{exit !(n==1 && ok==1)}'
 }
+diagnose_listeners() {
+  log 'Listener startup diagnostics (before rollback):' >&2
+  systemctl show -p ActiveState -p SubState -p MainPID -p ExecMainStatus "$SERVICE_NAME.service" >&2 || true
+  ss -H -ltnp '( sport = :443 )' >&2 || true
+  ss -H -lunp '( sport = :443 )' >&2 || true
+  journalctl -u "$SERVICE_NAME.service" -n 40 --no-pager -o short-precise >&2 || true
+}
 verify_guard() {
   [[ -s $CONF/egress.expected ]] || die 'Missing expected egress rules.'
   nft -nn list table inet mihomo_pq >"$TMP/egress-check" || die 'Egress table missing; stop the service.'
@@ -246,6 +253,7 @@ client={'mode':'rule','log-level':'warning','allow-lan':False,'ipv6':False,'mixe
 nodes=[dict(vless,server='127.0.0.1'),dict(hy2,server='127.0.0.1'),dict(vless,name='BAD-VLESS',server='127.0.0.1',uuid=str(uuid.uuid4())),dict(hy2,name='BAD-HY2',server='127.0.0.1',password=secrets.token_hex(32))]
 test={'mode':'rule','log-level':'warning','ipv6':False,'allow-lan':False,'proxies':nodes,'listeners':[{'name':'test-'+str(i),'type':'mixed','listen':'127.0.0.1','port':17891+i,'proxy':n['name'],'udp':True} for i,n in enumerate(nodes)],'rules':['MATCH,REJECT']}
 stage = dict(server, listeners=[dict(x, listen='127.0.0.1') for x in server['listeners']])
+stage['log-level'] = 'info'
 for name, obj in [('server.yaml',server),('stage.yaml',stage),('client.yaml',client),('test.yaml',test)]:
     p.joinpath(name).write_text(yaml.safe_dump(obj,sort_keys=False))
 p.joinpath('blocked4').write_text(', '.join(blocked4))
@@ -307,6 +315,10 @@ PartOf=mihomo-pq-egress.service
 Type=simple
 User=mihomo-pq
 Group=mihomo-pq
+# Mihomo v1.19.34 validates certificate file paths when creating listeners.
+# Allow only the dedicated certificate directory outside the state directory.
+Environment=SAFE_PATHS=/etc/mihomo-pq/tls
+Environment=SKIP_SAFE_PATH_CHECK=false
 StateDirectory=mihomo-pq
 StateDirectoryMode=0700
 ExecStartPre=+/usr/sbin/nft -f /etc/mihomo-pq/egress.nft
@@ -334,8 +346,8 @@ WantedBy=multi-user.target
 UNITFILE
 chmod 0644 "$UNIT" "$FWUNIT"
 install -d -m 0700 -o "$SERVICE_NAME" -g "$SERVICE_NAME" /var/lib/mihomo-pq
-runuser -u "$SERVICE_NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Loopback server configuration rejected.'
-runuser -u "$SERVICE_NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.public.yaml" || die 'Public server configuration rejected.'
+runuser -u "$SERVICE_NAME" -- env SAFE_PATHS="$CONF/tls" SKIP_SAFE_PATH_CHECK=false "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Loopback server configuration rejected.'
+runuser -u "$SERVICE_NAME" -- env SAFE_PATHS="$CONF/tls" SKIP_SAFE_PATH_CHECK=false "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.public.yaml" || die 'Public server configuration rejected.'
 mkdir -m 0700 "$TMP/client-state" "$TMP/test-state"
 "$BIN" -t -d "$TMP/client-state" -f "$TMP/client.yaml" || die 'Client configuration rejected by Mihomo.'
 "$BIN" -t -d "$TMP/test-state" -f "$TMP/test.yaml" || die 'Local test configuration rejected.'
@@ -344,13 +356,13 @@ systemctl start "$SERVICE_NAME-egress.service"
 nft -nn list table inet mihomo_pq >"$CONF/egress.expected" || die 'Cannot capture installed guard.'
 [[ -s $CONF/egress.expected ]] || die 'Empty egress rules.'
 log 'Starting loopback-only validation; public proxy listeners remain closed.'
-systemctl start "$SERVICE_NAME.service"
+systemctl start "$SERVICE_NAME.service" || { diagnose_listeners; die 'Service startup failed.'; }
 for _ in {1..20}; do
   if listeners_ok 127.0.0.1; then break; fi
   sleep 1
 done
-systemctl is-active --quiet "$SERVICE_NAME.service" || die 'Server startup failed; check journalctl -u mihomo-pq.'
-listeners_ok 127.0.0.1 || die 'Expected loopback-only Mihomo listeners did not start.'
+systemctl is-active --quiet "$SERVICE_NAME.service" || { diagnose_listeners; die 'Server startup failed.'; }
+listeners_ok 127.0.0.1 || { diagnose_listeners; die 'Expected loopback-only Mihomo listeners did not start.'; }
 verify_guard
 probe_quic "$DOMAIN" 127.0.0.1
 log 'Testing real local authenticated connections and rejected credentials.'
@@ -474,13 +486,13 @@ fi
 log 'Local validation passed; activating the public IPv4 listeners.'
 systemctl stop "$SERVICE_NAME.service"
 mv -f "$CONF/config.public.yaml" "$CONF/config.yaml"
-systemctl start "$SERVICE_NAME.service"
+systemctl start "$SERVICE_NAME.service" || { diagnose_listeners; die 'Service startup failed.'; }
 for _ in {1..20}; do
   if listeners_ok "$IP"; then break; fi
   sleep 1
 done
-systemctl is-active --quiet "$SERVICE_NAME.service" || die 'Public server startup failed.'
-listeners_ok "$IP" || die 'Expected public IPv4 listeners did not start.'
+systemctl is-active --quiet "$SERVICE_NAME.service" || { diagnose_listeners; die 'Public server startup failed.'; }
+listeners_ok "$IP" || { diagnose_listeners; die 'Expected public IPv4 listeners did not start.'; }
 verify_guard
 probe_quic "$DOMAIN" "$IP"
 # Renew only the selected ACME lineage. For external certificates, replace both files and restart manually.
