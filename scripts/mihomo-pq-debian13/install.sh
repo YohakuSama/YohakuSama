@@ -5,8 +5,8 @@
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-VERSION=v1.19.34
-NAME=mihomo-pq
+MIHOMO_VERSION=v1.19.34
+SERVICE_NAME=mihomo-pq
 CONF=/etc/mihomo-pq
 STATE=/var/lib/mihomo-pq
 BIN=/usr/local/libexec/mihomo-pq
@@ -56,20 +56,20 @@ cleanup() {
     else
       log 'Installation failed; stopping and removing only the new service/configuration.'
     fi
-    systemctl disable --now "$NAME.service" >/dev/null 2>&1
+    systemctl disable --now "$SERVICE_NAME.service" >/dev/null 2>&1
     # Do not remove the firewall while a server might still be running.
     if [[ -e $UNIT ]]; then
       systemctl daemon-reload >/dev/null 2>&1
       local active mainpid
-      active=$(systemctl show -p ActiveState --value "$NAME.service" 2>/dev/null)
-      mainpid=$(systemctl show -p MainPID --value "$NAME.service" 2>/dev/null)
+      active=$(systemctl show -p ActiveState --value "$SERVICE_NAME.service" 2>/dev/null)
+      mainpid=$(systemctl show -p MainPID --value "$SERVICE_NAME.service" 2>/dev/null)
       if [[ ! $active =~ ^(inactive|failed)$ || $mainpid != 0 ]]; then
         log 'Unable to confirm service stopped. Retaining firewall and configuration; stop the service manually.' >&2
         [[ -z $TMP ]] || rm -rf -- "$TMP"
         exit 1
       fi
     fi
-    systemctl stop "$NAME-egress.service" >/dev/null 2>&1
+    systemctl stop "$SERVICE_NAME-egress.service" >/dev/null 2>&1
     if nft list table inet mihomo_pq >/dev/null 2>&1; then
       nft delete table inet mihomo_pq || { log 'Failed to remove dedicated firewall table; preserving configuration.' >&2; [[ -z $TMP ]] || rm -rf -- "$TMP"; exit 1; }
     fi
@@ -103,8 +103,8 @@ done
 [[ $EUID == 0 ]] || die 'Run as root (sudo bash install.sh ...).'
 [[ $(cat /proc/1/comm) == systemd ]] || die 'A running systemd host is required.'
 # shellcheck disable=SC1091
-source /etc/os-release
-[[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]] || die 'Only Debian 13 is supported.'
+( unset ID VERSION_ID; source /etc/os-release && [[ ${ID:-} == debian && ${VERSION_ID:-} == 13 ]] ) || die 'Only Debian 13 is supported.'
+readonly MIHOMO_VERSION SERVICE_NAME
 mkdir -p /run/lock
 exec 9>/run/lock/mihomo-pq-install.lock
 flock -n 9 || die 'Another install/check is running.'
@@ -123,7 +123,7 @@ probe_quic() {
 }
 listeners_ok() {
   local pid addr=$1
-  pid=$(systemctl show -p MainPID --value "$NAME.service")
+  pid=$(systemctl show -p MainPID --value "$SERVICE_NAME.service")
   [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
   # Require exactly one TCP and one UDP listener on the intended IPv4, owned by this process.
   ss -H -ltnp '( sport = :443 )' | awk -v bind="$addr:443" -v pid="$pid" '
@@ -138,8 +138,8 @@ verify_guard() {
 }
 if (( CHECK )); then
   [[ -s $CONF/domain && -s $CONF/address && -x $BIN ]] || die 'Not installed or missing installation metadata.'
-  systemctl is-active --quiet "$NAME.service" || die 'Mihomo is not active.'
-  systemctl is-active --quiet "$NAME-egress.service" || die 'Egress guard is not active.'
+  systemctl is-active --quiet "$SERVICE_NAME.service" || die 'Mihomo is not active.'
+  systemctl is-active --quiet "$SERVICE_NAME-egress.service" || die 'Egress guard is not active.'
   verify_guard
   listeners_ok "$(cat "$CONF/address")" || die 'Expected Mihomo-owned TCP/UDP listeners missing.'
   probe_quic "$(cat "$CONF/domain")" "$(cat "$CONF/address")"
@@ -159,12 +159,12 @@ fi
 for p in "$CONF" "$STATE" "$BIN" "$CLIENT" "$UNIT" "$FWUNIT" "$HOOK"; do
   [[ ! -e $p && ! -L $p ]] || die "Existing path $p; refusing to overwrite."
 done
-for unit in "$NAME.service" "$NAME-egress.service"; do
+for unit in "$SERVICE_NAME.service" "$SERVICE_NAME-egress.service"; do
   if systemctl cat "$unit" >/dev/null 2>&1; then die "Existing systemd unit $unit; refusing to replace it."; fi
 done
 case $(dpkg --print-architecture) in
-  amd64) ASSET="mihomo-linux-amd64-v1-$VERSION.gz"; SHA=0c07340a01408d033dda4088ea2a4c1e4d82aeed7b2f84f7c046e93b6ff3290c ;;
-  arm64) ASSET="mihomo-linux-arm64-$VERSION.gz"; SHA=daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f ;;
+  amd64) ASSET="mihomo-linux-amd64-v1-$MIHOMO_VERSION.gz"; SHA=0c07340a01408d033dda4088ea2a4c1e4d82aeed7b2f84f7c046e93b6ff3290c ;;
+  arm64) ASSET="mihomo-linux-arm64-$MIHOMO_VERSION.gz"; SHA=daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f ;;
   *) die 'Supported architectures: amd64 and arm64.' ;;
 esac
 log 'Installing prerequisites (no distribution upgrade).'
@@ -190,13 +190,15 @@ assert not p.joinpath('aaaa').read_text().strip(), 'Remove AAAA for this IPv4-on
 print(a[0])
 PY
 ) || die 'DNS preflight failed.'
-log 'Downloading pinned Mihomo release and verifying SHA-256.'
+RELEASE_URL="https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/$ASSET"
+[[ $RELEASE_URL =~ ^https://github\.com/MetaCubeX/mihomo/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/mihomo-linux-[a-z0-9-]+-v[0-9]+\.[0-9]+\.[0-9]+\.gz$ ]] || die 'Invalid pinned release URL.'
+log "Downloading $ASSET and verifying SHA-256."
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 300 \
-  "https://github.com/MetaCubeX/mihomo/releases/download/$VERSION/$ASSET" -o "$TMP/mihomo.gz"
+  "$RELEASE_URL" -o "$TMP/mihomo.gz" || die "Failed to download $RELEASE_URL"
 printf '%s  %s\n' "$SHA" "$TMP/mihomo.gz" | sha256sum --check --status || die 'Release SHA-256 mismatch.'
 gzip -dc "$TMP/mihomo.gz" >"$TMP/mihomo"
 chmod 0755 "$TMP/mihomo"
-"$TMP/mihomo" -v | grep -F "$VERSION" || die 'Unexpected Mihomo version.'
+"$TMP/mihomo" -v | grep -F "$MIHOMO_VERSION" || die 'Unexpected Mihomo version.'
 # Obtain a trusted certificate. Never fall back to a self-signed certificate.
 if [[ -z $CERT ]]; then
   LINEAGE="mihomo-pq-$DOMAIN"
@@ -249,19 +251,19 @@ for name, obj in [('server.yaml',server),('stage.yaml',stage),('client.yaml',cli
 p.joinpath('blocked4').write_text(', '.join(blocked4))
 PY
 log 'Installing isolated service and egress guard.'
-getent passwd "$NAME" >/dev/null || useradd --system --user-group --home-dir /var/lib/mihomo-pq --shell /usr/sbin/nologin "$NAME"
-SUID=$(id -u "$NAME")
-[[ $SUID -gt 0 && $SUID -lt 1000 && $(id -gn "$NAME") == "$NAME" ]] || die 'Invalid service account.'
-IFS=: read -r _ _ _ _ _ service_home service_shell < <(getent passwd "$NAME")
+getent passwd "$SERVICE_NAME" >/dev/null || useradd --system --user-group --home-dir /var/lib/mihomo-pq --shell /usr/sbin/nologin "$SERVICE_NAME"
+SUID=$(id -u "$SERVICE_NAME")
+[[ $SUID -gt 0 && $SUID -lt 1000 && $(id -gn "$SERVICE_NAME") == "$SERVICE_NAME" ]] || die 'Invalid service account.'
+IFS=: read -r _ _ _ _ _ service_home service_shell < <(getent passwd "$SERVICE_NAME")
 [[ $service_home == "$STATE" && $service_shell == /usr/sbin/nologin ]] || die 'Existing service account is incompatible.'
 ARMED=1
 install -d -m 0755 /usr/local/libexec
 install -m 0755 "$TMP/mihomo" "$BIN"
-install -d -m 0750 -o root -g "$NAME" "$CONF" "$CONF/tls"
-install -m 0640 -o root -g "$NAME" "$CERT" "$CONF/tls/fullchain.pem"
-install -m 0640 -o root -g "$NAME" "$KEY" "$CONF/tls/privkey.pem"
-install -m 0640 -o root -g "$NAME" "$TMP/stage.yaml" "$CONF/config.yaml"
-install -m 0640 -o root -g "$NAME" "$TMP/server.yaml" "$CONF/config.public.yaml"
+install -d -m 0750 -o root -g "$SERVICE_NAME" "$CONF" "$CONF/tls"
+install -m 0640 -o root -g "$SERVICE_NAME" "$CERT" "$CONF/tls/fullchain.pem"
+install -m 0640 -o root -g "$SERVICE_NAME" "$KEY" "$CONF/tls/privkey.pem"
+install -m 0640 -o root -g "$SERVICE_NAME" "$TMP/stage.yaml" "$CONF/config.yaml"
+install -m 0640 -o root -g "$SERVICE_NAME" "$TMP/server.yaml" "$CONF/config.public.yaml"
 printf '%s\n' "$DOMAIN" >"$CONF/domain"
 printf '%s\n' "$IP" >"$CONF/address"
 cat >"$CONF/egress.nft" <<NFT
@@ -331,23 +333,23 @@ TasksMax=256
 WantedBy=multi-user.target
 UNITFILE
 chmod 0644 "$UNIT" "$FWUNIT"
-install -d -m 0700 -o "$NAME" -g "$NAME" /var/lib/mihomo-pq
-runuser -u "$NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Loopback server configuration rejected.'
-runuser -u "$NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.public.yaml" || die 'Public server configuration rejected.'
+install -d -m 0700 -o "$SERVICE_NAME" -g "$SERVICE_NAME" /var/lib/mihomo-pq
+runuser -u "$SERVICE_NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.yaml" || die 'Loopback server configuration rejected.'
+runuser -u "$SERVICE_NAME" -- "$BIN" -t -d /var/lib/mihomo-pq -f "$CONF/config.public.yaml" || die 'Public server configuration rejected.'
 mkdir -m 0700 "$TMP/client-state" "$TMP/test-state"
 "$BIN" -t -d "$TMP/client-state" -f "$TMP/client.yaml" || die 'Client configuration rejected by Mihomo.'
 "$BIN" -t -d "$TMP/test-state" -f "$TMP/test.yaml" || die 'Local test configuration rejected.'
 systemctl daemon-reload
-systemctl start "$NAME-egress.service"
+systemctl start "$SERVICE_NAME-egress.service"
 nft -nn list table inet mihomo_pq >"$CONF/egress.expected" || die 'Cannot capture installed guard.'
 [[ -s $CONF/egress.expected ]] || die 'Empty egress rules.'
 log 'Starting loopback-only validation; public proxy listeners remain closed.'
-systemctl start "$NAME.service"
+systemctl start "$SERVICE_NAME.service"
 for _ in {1..20}; do
   if listeners_ok 127.0.0.1; then break; fi
   sleep 1
 done
-systemctl is-active --quiet "$NAME.service" || die 'Server startup failed; check journalctl -u mihomo-pq.'
+systemctl is-active --quiet "$SERVICE_NAME.service" || die 'Server startup failed; check journalctl -u mihomo-pq.'
 listeners_ok 127.0.0.1 || die 'Expected loopback-only Mihomo listeners did not start.'
 verify_guard
 probe_quic "$DOMAIN" 127.0.0.1
@@ -382,7 +384,7 @@ for _ in {1..10}; do
   sleep 1
 done
 grep -Fxq 'mihomo-private-target-test' "$TMP/sentinel-response" || die 'Private target test fixture failed.'
-if runuser -u "$NAME" -- curl --noproxy '*' --silent --connect-timeout 3 --max-time 5 http://127.0.0.1:17901/ >/dev/null 2>&1; then
+if runuser -u "$SERVICE_NAME" -- curl --noproxy '*' --silent --connect-timeout 3 --max-time 5 http://127.0.0.1:17901/ >/dev/null 2>&1; then
   die 'Kernel egress guard allowed a new service-UID connection to loopback.'
 fi
 for port in 17891 17892; do
@@ -470,14 +472,14 @@ if (( VALIDATE_ONLY )); then
   exit 0
 fi
 log 'Local validation passed; activating the public IPv4 listeners.'
-systemctl stop "$NAME.service"
+systemctl stop "$SERVICE_NAME.service"
 mv -f "$CONF/config.public.yaml" "$CONF/config.yaml"
-systemctl start "$NAME.service"
+systemctl start "$SERVICE_NAME.service"
 for _ in {1..20}; do
   if listeners_ok "$IP"; then break; fi
   sleep 1
 done
-systemctl is-active --quiet "$NAME.service" || die 'Public server startup failed.'
+systemctl is-active --quiet "$SERVICE_NAME.service" || die 'Public server startup failed.'
 listeners_ok "$IP" || die 'Expected public IPv4 listeners did not start.'
 verify_guard
 probe_quic "$DOMAIN" "$IP"
@@ -540,7 +542,7 @@ RENEW
   systemctl enable --now certbot.timer
 fi
 install -m 0600 -o root -g root "$TMP/client.yaml" "$CLIENT"
-systemctl enable "$NAME.service"
+systemctl enable "$SERVICE_NAME.service"
 ARMED=0
 log 'Installation and local TCP, UDP, authentication, private-target and QUIC checks passed.'
 log "Private FlClash RS profile: $CLIENT (copy via SSH/SCP; never publish)."
