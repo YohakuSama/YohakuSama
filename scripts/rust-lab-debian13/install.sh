@@ -169,8 +169,10 @@ for name in ('Reliable','Datagram'):
     g=next(x for x in gs if x['name']==name)
     if g.get('type')!='select' or not isinstance(g.get('proxies'),list) or not g['proxies'] or g.get('use') or g.get('include-all-providers'):
         raise SystemExit('Expected explicit manual select group: '+name)
-if not rules or not isinstance(rules[0],str) or rules[0].upper()!='NETWORK,UDP,DATAGRAM':
-    raise SystemExit('Expected UDP routing rule is missing; refusing to guess how to route TCP-only AnyTLS.')
+# Preserve rule order and policy verbatim. AnyTLS 0.5.7 supports both UoT v2 modes,
+# so UDP routed through Reliable does not require a special first rule.
+if not rules or any(not isinstance(rule,str) or not rule.strip() for rule in rules):
+    raise SystemExit('Expected a nonempty list of routing rules.')
 # Implicit all-proxy groups can silently auto-select new nodes. Refuse rather than alter them.
 if any(g.get('include-all') or g.get('include-all-proxies') for g in gs): raise SystemExit('Source contains include-all proxy groups. Refusing implicit lab mixing; original remains untouched.')
 PY
@@ -237,7 +239,7 @@ shadow={'inbounds':[{'tag':'lab-in','type':'shadowquic','bind-addr':f'0.0.0.0:{s
         'log-level':'info'}
 (work/'config/shadowquic.yaml').write_text(yaml.safe_dump(shadow,sort_keys=False))
 lab=[{'name':'AnyTLS-Rust','type':'anytls','server':ip,'port':ap,'password':any_pw,
-      'sni':sni,'fingerprint':fp,'skip-cert-verify':False,'udp':False},
+      'sni':sni,'fingerprint':fp,'skip-cert-verify':False,'udp':True},
      {'name':'ShadowQUIC-Rust','type':'shadowquic','server':ip,'port':sp,'username':user,'password':sq_pw,
       'sni':jls,'alpn':['h3'],'zero-rtt':False,'udp-over-stream':False,'congestion-controller':'bbr'}]
 c['proxies'].extend(copy.deepcopy(lab))
@@ -405,7 +407,7 @@ for url in https://www.gstatic.com/generate_204 https://example.com/ https://www
     if curl --noproxy '*' -4fsS --connect-timeout 6 --max-time 12 -o /dev/null "$url"; then PROBE=$url; break; fi
 done
 [[ -n $PROBE ]] || fail 'No public HTTPS verification endpoint reachable directly from VPS.'
-# Public DNS probe through the native UDP relay; loopback targets are denied by policy.
+# Public DNS probe through each UDP relay (AnyTLS UoT or ShadowQUIC datagram).
 cat > "$WORK/test-udp.py" <<'PY'
 import secrets,socket,struct,sys
 port=int(sys.argv[1])
@@ -435,7 +437,7 @@ def probe(resolver):
         ident,flags,qd,answers,_,_=struct.unpack('!6H',data[10:22])
         assert ident==txid and flags&0x8000 and not flags&15 and qd==1 and answers>0,'Invalid DNS response'
 for resolver in ('1.1.1.1','9.9.9.9'):
-    try: probe(resolver); print('ShadowQUIC native UDP relay PASS'); break
+    try: probe(resolver); print('UDP relay PASS'); break
     except (OSError,AssertionError,ValueError,struct.error) as exc: last=exc
 else: raise SystemExit(f'UDP relay failed: {last}')
 PY
@@ -488,10 +490,8 @@ PY
     log "$name authenticated HTTPS proxy PASS."
     if curl --noproxy '' --proxy "socks5h://127.0.0.1:$badport" -fsS --connect-timeout 5 --max-time 12 -o /dev/null "$PROBE" 2>/dev/null; then fail "$name accepted invalid credentials."; fi
     if curl --noproxy '' --proxy "socks5h://127.0.0.1:$port" -fsS --connect-timeout 5 --max-time 10 -o /dev/null "http://127.0.0.1:$SENTINEL_PORT/" 2>/dev/null; then fail "$name allowed private loopback target."; fi
-    if [[ $name == ShadowQUIC-Rust ]]; then
-        timeout 25 python3 "$WORK/test-udp.py" "$port" > "$WORK/ShadowQUIC-UDP.log" 2>&1 || fail 'ShadowQUIC UDP relay test failed.'
-        log 'ShadowQUIC native UDP relay PASS.'
-    fi
+    timeout 25 python3 "$WORK/test-udp.py" "$port" > "$WORK/$name-UDP.log" 2>&1 || fail "$name UDP relay test failed."
+    log "$name UDP relay PASS."
     curl --noproxy '' --proxy "http://127.0.0.1:$port" -4fsS --connect-timeout 10 --max-time 35 -o /dev/null "$PROBE" || fail "$name final authenticated HTTPS test failed."
     stop_test
     log "$name negative authentication and private-target checks PASS."
@@ -514,11 +514,11 @@ ln -- "$STAGE" "$OUT"; OUT_CREATED=1
 rm -f -- "$STAGE"; STAGE=''
 systemctl enable "$ANY_UNIT" "$SQ_UNIT"
 DONE=1
-log 'SUCCESS: authenticated HTTPS, wrong-password rejection, private-target rejection, and ShadowQUIC native UDP passed locally.'
+log 'SUCCESS: authenticated HTTPS, wrong-password rejection, private-target rejection, and UDP relay for both nodes passed locally.'
 log "New profile: $OUT"
 log "Original profile unchanged: $SRC"
 log "New ports: TCP $AP, UDP $SP"
-log 'Reliable: original choice plus AnyTLS-Rust (TCP only).'
+log 'Reliable: original choice plus AnyTLS-Rust (TCP transport, including UDP-over-TCP).'
 log 'Datagram: original choice plus ShadowQUIC-Rust.'
 log 'No existing proxy daemon, firewall table, sysctl, package, host DNS, TUN or routing rule was modified.'
 log 'Public WAN reachability, actual FlClash core version and peak-hour performance are not established by the local checks.'
