@@ -13,7 +13,10 @@ BASE = P('/opt/dmit-trio')
 PROFILE = P('/root/dmit-trio-client.yaml')
 UNIT = 'dmit-trio.service'
 USER = 'dmit-trio-svc'
-PORTS = ((19443, 'tcp'), (19444, 'tcp'), (19444, 'udp'), (19445, 'udp'))
+MIERU_PORT = 443
+SS_PORT = 34444
+TUIC_PORT = 443
+PORTS = ((MIERU_PORT, 'tcp'), (SS_PORT, 'tcp'), (SS_PORT, 'udp'), (TUIC_PORT, 'udp'))
 OLD = ('yohaku-anytls-lab.service', 'yohaku-shadowquic-lab.service',
        'mihomo-pq.service', 'yohaku-proxy.service', 'x-ui.service', UNIT,
        'yohaku-rust-lab-egress.service', 'mihomo-pq-egress.service',
@@ -129,17 +132,17 @@ def configs(stage, ip, inner, fingerprint, ech, traffic):
     base64.b64decode(config[1], validate=True)
     mp, sp, tp, uid = secrets.token_urlsafe(32), base64.b64encode(secrets.token_bytes(32)).decode(), secrets.token_urlsafe(32), str(uuid.uuid4())
     read = lambda name: (stage/name).read_text()
-    a = dict(name='mieru', type='mieru', listen='0.0.0.0', port=19443, transport='TCP', users={'owner':mp}, **{'user-hint-is-mandatory':True})
-    b = dict(name='ss2022', type='shadowsocks', listen='0.0.0.0', port=19444, cipher='2022-blake3-aes-256-gcm', password=sp, udp=True)
-    c = dict(name='tuic', type='tuic', listen='0.0.0.0', port=19445, users={uid:tp}, certificate=read('server.crt'), alpn=['h3'], **{'private-key':read('server.key'),'client-auth-type':'require-and-verify','client-auth-cert':read('ca.crt'),'ech-key':key[0]+'\n','congestion-controller':'bbr','bbr-profile':'standard','authentication-timeout':5000})
+    a = dict(name='mieru', type='mieru', listen='0.0.0.0', port=MIERU_PORT, transport='TCP', users={'owner':mp}, **{'user-hint-is-mandatory':True})
+    b = dict(name='ss2022', type='shadowsocks', listen='0.0.0.0', port=SS_PORT, cipher='2022-blake3-aes-256-gcm', password=sp, udp=True)
+    c = dict(name='tuic', type='tuic', listen='0.0.0.0', port=TUIC_PORT, users={uid:tp}, certificate=read('server.crt'), alpn=['h3'], **{'private-key':read('server.key'),'client-auth-type':'require-and-verify','client-auth-cert':read('ca.crt'),'ech-key':key[0]+'\n','congestion-controller':'bbr','bbr-profile':'standard','authentication-timeout':5000})
     rules = ['IP-CIDR,'+x+',REJECT' for x in (*BLOCK4,ip+'/32')] + ['IP-CIDR6,'+x+',REJECT' for x in BLOCK6] + ['MATCH,DIRECT']
     server = {'mode':'rule','ipv6':False,'allow-lan':False,'log-level':'warning','listeners':[a,b,c],'rules':rules}
     common = {'server':ip,'udp':True,'ip-version':'ipv4'}
-    m = dict(name='Mieru-TCP',type='mieru',port=19443,transport='TCP',username='owner',password=mp,multiplexing='MULTIPLEXING_LOW',**common,**{'handshake-mode':'HANDSHAKE_STANDARD'})
+    m = dict(name='Mieru-TCP',type='mieru',port=MIERU_PORT,transport='TCP',username='owner',password=mp,multiplexing='MULTIPLEXING_LOW',**common,**{'handshake-mode':'HANDSHAKE_STANDARD'})
     if traffic:
         a['traffic-pattern'] = m['traffic-pattern'] = traffic
-    s = dict(name='SS2022',type='ss',port=19444,cipher=b['cipher'],password=sp,**common,**{'udp-over-tcp':False})
-    t = dict(name='TUIC-v5',type='tuic',port=19445,uuid=uid,password=tp,sni=inner,alpn=['h3'],certificate=read('client.crt'),fingerprint=fingerprint,**common,**{'private-key':read('client.key'),'skip-cert-verify':False,'reduce-rtt':False,'fast-open':False,'udp-relay-mode':'native','congestion-controller':'bbr','bbr-profile':'standard','ech-opts':{'enable':True,'config':config[1]}})
+    s = dict(name='SS2022',type='ss',port=SS_PORT,cipher=b['cipher'],password=sp,**common,**{'udp-over-tcp':False})
+    t = dict(name='TUIC-v5',type='tuic',port=TUIC_PORT,uuid=uid,password=tp,sni=inner,alpn=['h3'],certificate=read('client.crt'),fingerprint=fingerprint,**common,**{'private-key':read('client.key'),'skip-cert-verify':False,'reduce-rtt':False,'fast-open':False,'udp-relay-mode':'native','congestion-controller':'bbr','bbr-profile':'standard','ech-opts':{'enable':True,'config':config[1]}})
     client = {'mixed-port':7890,'allow-lan':False,'bind-address':'127.0.0.1','ipv6':False,'mode':'rule','log-level':'warning','proxies':[m,s,t],'proxy-groups':[{'name':'DMIT','type':'select','proxies':[m['name'],s['name'],t['name']]}],'rules':['MATCH,DMIT']}
     return server, client
 
@@ -253,9 +256,14 @@ def check_unknown():
                 raise RuntimeError('Unmanaged proxy listener: '+line)
 
 
+def port_listeners(port, proto):
+    return [line for line in out('ss','-H','-lntup','sport','=',':'+str(port)).splitlines()
+            if line.split() and line.split()[0] == proto]
+
+
 def check_target_ports():
-    for port in sorted({p for p,_ in PORTS}):
-        for line in out('ss','-H','-lntup','sport','=',':'+str(port)).splitlines():
+    for port, proto in PORTS:
+        for line in port_listeners(port, proto):
             pids=re.findall(r'pid=(\d+)',line)
             if not pids: raise RuntimeError('Unidentified owner of target port: '+line)
             for pid in pids:
@@ -304,8 +312,8 @@ def retire(fw):
     check_unknown()
     if active_units().intersection(OLD): raise RuntimeError('Old service remains active')
     for port, proto in PORTS:
-        if out('ss','-H','-lntup','sport','=',':'+str(port)):
-            raise RuntimeError('Port still occupied: '+str(port))
+        if port_listeners(port, proto):
+            raise RuntimeError(f'Port still occupied: {proto}/{port}')
 
 
 def guard(stage, uid, ip):
@@ -373,6 +381,8 @@ ReloadPropagatedFrom=nftables.service
 [Service]
 Type=simple
 User=dmit-trio-svc
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 StateDirectory=dmit-trio
 StateDirectoryMode=0700
 LoadCredential=server.yaml:/opt/dmit-trio/server.yaml
@@ -396,7 +406,7 @@ WantedBy=multi-user.target
             run('nft','list','table','inet','dmit_trio')
             pid=out('systemctl','show','-p','MainPID','--value',UNIT)
             for port, proto in PORTS:
-                if not any(line.startswith(proto+' ') and re.search(r'pid='+pid+r'[,)]',line) for line in out('ss','-H','-lntup','sport','=',':'+str(port)).splitlines()):
+                if not any(re.search(r'pid='+pid+r'[,)]',line) for line in port_listeners(port, proto)):
                     raise RuntimeError(f'New listener missing: {proto}/{port}')
             smoke(stage,binary,server,client,loopback=False)
             run('systemctl','enable',UNIT)
@@ -404,7 +414,7 @@ WantedBy=multi-user.target
             run('systemctl','stop',UNIT,check=False)
             raise
     print('Deployment successful:',PROFILE,flush=True)
-    print('Inbound: 19443/TCP, 19444/TCP+UDP, 19445/UDP; existing ingress firewall unchanged.')
+    print(f'Inbound: {MIERU_PORT}/TCP, {SS_PORT}/TCP+UDP, {TUIC_PORT}/UDP; existing ingress firewall unchanged.')
     print('Kernel TCP congestion control:',P('/proc/sys/net/ipv4/tcp_congestion_control').read_text().strip())
     print(out('ss','-lntup'))
 
